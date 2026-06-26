@@ -1,0 +1,18 @@
+width: 640
+height: 360
+
+# Fill these values with tools/calibrate_camera.py output.
+# Without calibration, precision backends that need metric pose will refuse to run.
+camera_matrix:
+  - [620.0, 0.0, 320.0]
+  - [0.0, 620.0, 180.0]
+  - [0.0, 0.0, 1.0]
+dist_coeffs: [0.0, 0.0, 0.0, 0.0, 0.0]
+
+# Marker side length in meters. Print/measure the physical marker, then set it here.
+marker_length_m: 0.08
+
+# ChArUco calibration board physical dimensions in meters.
+charuco_square_length_m: 0.04
+charuco_marker_length_m: 0.03
+dictionary: DICT_5X5_100
