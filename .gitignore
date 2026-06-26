@@ -11,4 +11,5 @@ __pycache__/
 .ruff_cache/
 
 output/
+output/offline_sessions/
 .vscode/

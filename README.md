@@ -98,6 +98,34 @@ Save a final map image:
 python D:\renesas_project\workspace-mapping\main.py --headless --frames 60 --source-type auto --save-map D:\renesas_project\workspace-mapping\output\map.png
 ```
 
+## Offline High-Quality Stitching Experiment
+
+If real-time stitching quality is not enough, use the separate offline experiment flow. It first saves source frames to disk, then stitches them offline from the saved images:
+
+Capture a session:
+
+```powershell
+python -m experiments.offline_stitching.capture_session `
+  --source-type auto `
+  --frames 120 `
+  --sample-every 2 `
+  --session-name aircraft_run
+```
+
+This creates a new folder under `output/offline_sessions/` and saves every selected frame as a JPEG before any stitching happens.
+
+Build an offline panorama from the saved images:
+
+```powershell
+python -m experiments.offline_stitching.stitch_session `
+  --session-dir D:\renesas_project\workspace-mapping\output\offline_sessions\aircraft_run_YYYYMMDD_HHMMSS `
+  --max-frames 30 `
+  --min-blur-score 45 `
+  --max-similarity 0.985
+```
+
+This experimental path uses OpenCV scan-mode stitching settings inspired by the official GitHub stitching pipeline: save-first capture, keyframe filtering, seam estimation, and multi-image blending for better offline results than the lightweight live fallback.
+
 ## Precision Mode
 
 For real precision, do not rely on the fallback. Use one of these:

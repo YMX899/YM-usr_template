@@ -56,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-telemetry", action="store_true", help="disable inertial telemetry polling")
     parser.add_argument("--local-port", type=int, default=0, help="local UDP port; 0 lets the OS choose")
     parser.add_argument("--rx-timeout", type=float, default=0.03, help="seconds to wait for SDK image data per UI tick")
-    parser.add_argument("--fps", type=float, default=15.0, help="target UI update rate")
+    parser.add_argument("--fps", type=float, default=30.0, help="target UI update rate")
     parser.add_argument("--headless", action="store_true", help="run without showing the window; useful for tests")
     parser.add_argument("--frames", type=int, default=45, help="headless frame count")
     parser.add_argument("--max-seconds", type=float, default=0.0, help="headless maximum wait time; 0 uses a generous default")

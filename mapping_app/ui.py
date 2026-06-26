@@ -34,11 +34,16 @@ class MappingWindow:
         self.last_map_image: tk.PhotoImage | None = None
         self.last_state = None
         self.frames_processed = 0
+        self._cached_map_photo: tk.PhotoImage | None = None
+        self._last_map_refresh = 0.0
+        self.map_refresh_hz = min(12.0, self.target_fps)
+        self.camera_preview_width = 260
+        self.map_preview_width = 260
 
         self.root = tk.Tk()
         self.root.title("UpMachine Professional Mapping")
-        self.root.geometry("1220x690")
-        self.root.minsize(980, 580)
+        self.root.geometry("1050x640")
+        self.root.minsize(960, 540)
         self.root.configure(bg="#eef2f6")
         self._build_ui()
         if self.headless:
@@ -70,10 +75,16 @@ class MappingWindow:
 
         content = ttk.Frame(self.root, style="Panel.TFrame")
         content.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=14, pady=(0, 14))
-        self.camera_label = tk.Label(content, bg="#0f172a", fg="#e5e7eb", text="camera frame", compound=tk.CENTER)
-        self.camera_label.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 6), pady=12)
-        self.map_label = tk.Label(content, bg="#f8fafc", fg="#1f2937", text="map", compound=tk.CENTER)
-        self.map_label.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 12), pady=12)
+        camera_frame = tk.Frame(content, width=self.camera_preview_width, height=260, bg="#0f172a")
+        camera_frame.pack(side=tk.LEFT, expand=False, padx=(12, 6), pady=12, anchor=tk.N)
+        camera_frame.pack_propagate(False)
+        self.camera_label = tk.Label(camera_frame, bg="#0f172a", fg="#e5e7eb", text="camera frame", compound=tk.CENTER)
+        self.camera_label.pack(fill=tk.BOTH, expand=True)
+        map_frame = tk.Frame(content, width=self.map_preview_width, height=self.map_preview_width, bg="#f8fafc")
+        map_frame.pack(side=tk.LEFT, expand=False, padx=(6, 12), pady=12, anchor=tk.N)
+        map_frame.pack_propagate(False)
+        self.map_label = tk.Label(map_frame, bg="#f8fafc", fg="#1f2937", text="map", compound=tk.CENTER)
+        self.map_label.pack(fill=tk.BOTH, expand=True)
 
         footer = ttk.Frame(self.root, style="Panel.TFrame")
         footer.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(0, 14))
@@ -96,6 +107,9 @@ class MappingWindow:
     def reset(self) -> None:
         self.mapper.reset()
         self.frames_processed = 0
+        self.last_state = None
+        self._cached_map_photo = None
+        self._last_map_refresh = 0.0
 
     def run(self) -> None:
         self.start()
@@ -125,6 +139,7 @@ class MappingWindow:
     def _tick(self) -> None:
         if not self.running:
             return
+        started = time.perf_counter()
         ok, frame = self.source.read()
         if ok:
             telemetry = self.telemetry.latest() if self.telemetry is not None else None
@@ -142,19 +157,32 @@ class MappingWindow:
             )
         else:
             self.status_label.configure(text=f"waiting for frame: {self.source.name}")
-        interval_ms = int(1000.0 / self.target_fps)
-        self.root.after(max(10, interval_ms), self._tick)
+        interval_s = 1.0 / self.target_fps
+        elapsed = time.perf_counter() - started
+        delay_ms = max(1, int(max(0.0, interval_s - elapsed) * 1000.0))
+        self.root.after(delay_ms, self._tick)
 
     def _show_images(self, camera: np.ndarray, map_image: np.ndarray) -> None:
         camera_rgb = cv2.cvtColor(camera, cv2.COLOR_BGR2RGB)
-        map_rgb = cv2.cvtColor(map_image, cv2.COLOR_BGR2RGB)
-        camera_rgb = self._fit_to_width(camera_rgb, 640)
-        map_rgb = self._fit_to_width(map_rgb, 520)
+        camera_rgb = self._fit_to_width(camera_rgb, self.camera_preview_width)
         self.last_camera_image = self._rgb_to_photo(camera_rgb)
-        self.last_map_image = self._rgb_to_photo(map_rgb)
+
+        now = time.perf_counter()
+        refresh_map = (
+            self._cached_map_photo is None
+            or (now - self._last_map_refresh) >= (1.0 / self.map_refresh_hz)
+        )
+        if refresh_map:
+            map_rgb = cv2.cvtColor(map_image, cv2.COLOR_BGR2RGB)
+            map_rgb = self._fit_to_width(map_rgb, self.map_preview_width)
+            self._cached_map_photo = self._rgb_to_photo(map_rgb)
+            self._last_map_refresh = now
+        self.last_map_image = self._cached_map_photo
+
         if not self.headless:
             self.camera_label.configure(image=self.last_camera_image, text="")
-            self.map_label.configure(image=self.last_map_image, text="")
+            if self.last_map_image is not None:
+                self.map_label.configure(image=self.last_map_image, text="")
 
     @staticmethod
     def _fit_to_width(image: np.ndarray, width: int) -> np.ndarray:
