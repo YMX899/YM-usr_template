@@ -72,7 +72,8 @@ class InertialTelemetryClient:
     ) -> None:
         self.host = str(host or DEFAULT_TELEMETRY_HOST).strip() or DEFAULT_TELEMETRY_HOST
         self.port = int(port)
-        self.http_base_url = _normalize_base_url(http_base_url or self.host)
+        self.http_overview_url = _normalize_overview_url(http_base_url or self.host)
+        self.http_base_url = _overview_to_base_url(self.http_overview_url)
         self.poll_hz = max(1.0, float(poll_hz))
         self.timeout = float(timeout)
         self.last_sample: InertialSample | None = None
@@ -139,8 +140,8 @@ class InertialTelemetryClient:
         return None
 
     def _poll_http(self) -> InertialSample | None:
-        for base_url in _candidate_base_urls(self.http_base_url):
-            req = request.Request(base_url + "/api/overview", headers={"Accept": "application/json"})
+        for overview_url in _candidate_overview_urls(self.http_overview_url):
+            req = request.Request(overview_url, headers={"Accept": "application/json"})
             try:
                 with request.urlopen(req, timeout=max(0.5, self.timeout * 4.0)) as resp:
                     payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
@@ -148,7 +149,8 @@ class InertialTelemetryClient:
                 self.last_error = str(exc)
                 continue
             if isinstance(payload, dict):
-                self.http_base_url = base_url
+                self.http_overview_url = overview_url
+                self.http_base_url = _overview_to_base_url(overview_url)
                 return parse_overview(payload)
         return None
 
@@ -312,6 +314,27 @@ def _normalize_base_url(value: str) -> str:
     return f"{parsed.scheme}://{host}{(':' + str(parsed.port)) if parsed.port else ''}".rstrip("/")
 
 
+def _normalize_overview_url(value: str) -> str:
+    text = str(value or DEFAULT_TELEMETRY_HOST).strip()
+    if not text.startswith(("http://", "https://")):
+        text = "http://" + text
+    parsed = parse.urlsplit(text)
+    host = parsed.hostname or DEFAULT_TELEMETRY_HOST
+    netloc = f"{host}{(':' + str(parsed.port)) if parsed.port else ''}"
+    path = parsed.path.rstrip("/") or "/api/overview"
+    if path == "/api":
+        path = "/api/overview"
+    elif not path.endswith("/api/overview"):
+        path = path + "/api/overview" if path != "/" else "/api/overview"
+    return parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+def _overview_to_base_url(overview_url: str) -> str:
+    parsed = parse.urlsplit(_normalize_overview_url(overview_url))
+    netloc = f"{parsed.hostname or DEFAULT_TELEMETRY_HOST}{(':' + str(parsed.port)) if parsed.port else ''}"
+    return parse.urlunsplit((parsed.scheme, netloc, "", "", "")).rstrip("/")
+
+
 def _candidate_hosts(host: str) -> tuple[str, ...]:
     primary = str(host or DEFAULT_TELEMETRY_HOST).strip() or DEFAULT_TELEMETRY_HOST
     names = {DEFAULT_TELEMETRY_HOST, "madflight"}
@@ -333,6 +356,20 @@ def _candidate_base_urls(base_url: str) -> tuple[str, ...]:
     candidates = [primary]
     for fallback in FALLBACK_HOSTS:
         candidate = _normalize_base_url(fallback)
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return tuple(candidates)
+
+
+def _candidate_overview_urls(overview_url: str) -> tuple[str, ...]:
+    primary = _normalize_overview_url(overview_url)
+    host = (parse.urlsplit(primary).hostname or "").lower().rstrip(".")
+    names = {DEFAULT_TELEMETRY_HOST, "madflight"}
+    if host not in names:
+        return (primary,)
+    candidates = [primary]
+    for fallback in FALLBACK_HOSTS:
+        candidate = _normalize_overview_url(fallback)
         if candidate not in candidates:
             candidates.append(candidate)
     return tuple(candidates)

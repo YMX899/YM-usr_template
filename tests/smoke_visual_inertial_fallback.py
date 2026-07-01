@@ -37,16 +37,18 @@ def main() -> None:
             gz_dps=8.0,
             altitude_m=1.0 + i * 0.01,
         )
-        _camera, mosaic, state = mapper.update(frame, telemetry=telemetry)
+        _camera, trajectory, state = mapper.update(frame, telemetry=telemetry)
     if state is None:
         raise SystemExit("no state")
-    if state.pose_source != "opencv_lk_affine_mosaic":
+    if state.pose_source != "opencv_pyrlk_ransac_trajectory":
         raise SystemExit("wrong pose source")
     if "test_imu" not in state.status:
-        raise SystemExit("telemetry was not reflected in map state")
-    if mosaic.shape[1] <= 700:
-        raise SystemExit(f"mosaic did not grow: {mosaic.shape}")
-    print("VISUAL_INERTIAL_FALLBACK_OK")
+        raise SystemExit("telemetry was not reflected in trajectory state")
+    if trajectory.shape[1] < 320 or trajectory.shape[0] < 320:
+        raise SystemExit(f"trajectory output is unexpectedly small: {trajectory.shape}")
+    if len(state.trajectory) <= 1:
+        raise SystemExit("trajectory did not accumulate points")
+    print("VISUAL_INERTIAL_TRAJECTORY_OK")
 
 
 if __name__ == "__main__":

@@ -31,19 +31,20 @@ class MappingWindow:
         self.headless = bool(headless)
         self.running = False
         self.last_camera_image: tk.PhotoImage | None = None
-        self.last_map_image: tk.PhotoImage | None = None
+        self.last_trajectory_image: tk.PhotoImage | None = None
         self.last_state = None
         self.frames_processed = 0
-        self._cached_map_photo: tk.PhotoImage | None = None
-        self._last_map_refresh = 0.0
-        self.map_refresh_hz = min(12.0, self.target_fps)
-        self.camera_preview_width = 260
-        self.map_preview_width = 260
+        self._cached_trajectory_photo: tk.PhotoImage | None = None
+        self._last_trajectory_refresh = 0.0
+        self._last_trajectory_box: tuple[int, int] = (0, 0)
+        self.trajectory_refresh_hz = min(12.0, self.target_fps)
+        self.camera_preview_size = (640, 480)
+        self.trajectory_preview_size = (560, 560)
 
         self.root = tk.Tk()
-        self.root.title("UpMachine Professional Mapping")
-        self.root.geometry("1050x640")
-        self.root.minsize(960, 540)
+        self.root.title("UpMachine Aircraft Trajectory")
+        self.root.geometry("1380x780")
+        self.root.minsize(1040, 620)
         self.root.configure(bg="#eef2f6")
         self._build_ui()
         if self.headless:
@@ -62,7 +63,7 @@ class MappingWindow:
 
         header = ttk.Frame(self.root, style="Panel.TFrame")
         header.pack(side=tk.TOP, fill=tk.X, padx=14, pady=(14, 8))
-        ttk.Label(header, text="Precision Mapping", style="Header.TLabel").pack(side=tk.LEFT, padx=12, pady=10)
+        ttk.Label(header, text="Aircraft Trajectory", style="Header.TLabel").pack(side=tk.LEFT, padx=12, pady=10)
         self.status_label = ttk.Label(
             header,
             text=f"backend: {self.mapper.name} | source: {self.source.name}",
@@ -75,16 +76,20 @@ class MappingWindow:
 
         content = ttk.Frame(self.root, style="Panel.TFrame")
         content.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=14, pady=(0, 14))
-        camera_frame = tk.Frame(content, width=self.camera_preview_width, height=260, bg="#0f172a")
-        camera_frame.pack(side=tk.LEFT, expand=False, padx=(12, 6), pady=12, anchor=tk.N)
-        camera_frame.pack_propagate(False)
+        camera_frame = tk.Frame(content, bg="#0f172a")
+        camera_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 6), pady=12)
         self.camera_label = tk.Label(camera_frame, bg="#0f172a", fg="#e5e7eb", text="camera frame", compound=tk.CENTER)
         self.camera_label.pack(fill=tk.BOTH, expand=True)
-        map_frame = tk.Frame(content, width=self.map_preview_width, height=self.map_preview_width, bg="#f8fafc")
-        map_frame.pack(side=tk.LEFT, expand=False, padx=(6, 12), pady=12, anchor=tk.N)
-        map_frame.pack_propagate(False)
-        self.map_label = tk.Label(map_frame, bg="#f8fafc", fg="#1f2937", text="map", compound=tk.CENTER)
-        self.map_label.pack(fill=tk.BOTH, expand=True)
+        trajectory_frame = tk.Frame(content, bg="#f8fafc")
+        trajectory_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 12), pady=12)
+        self.trajectory_label = tk.Label(
+            trajectory_frame,
+            bg="#f8fafc",
+            fg="#1f2937",
+            text="trajectory",
+            compound=tk.CENTER,
+        )
+        self.trajectory_label.pack(fill=tk.BOTH, expand=True)
 
         footer = ttk.Frame(self.root, style="Panel.TFrame")
         footer.pack(side=tk.BOTTOM, fill=tk.X, padx=14, pady=(0, 14))
@@ -108,8 +113,9 @@ class MappingWindow:
         self.mapper.reset()
         self.frames_processed = 0
         self.last_state = None
-        self._cached_map_photo = None
-        self._last_map_refresh = 0.0
+        self._cached_trajectory_photo = None
+        self._last_trajectory_refresh = 0.0
+        self._last_trajectory_box = (0, 0)
 
     def run(self) -> None:
         self.start()
@@ -143,11 +149,11 @@ class MappingWindow:
         ok, frame = self.source.read()
         if ok:
             telemetry = self.telemetry.latest() if self.telemetry is not None else None
-            camera, map_image, state = self.mapper.update(frame, telemetry=telemetry)
+            camera, trajectory_image, state = self.mapper.update(frame, telemetry=telemetry)
             self.last_state = state
             self.frames_processed += 1
             telemetry_text = f" | {telemetry.summary()}" if telemetry is not None and telemetry.is_fresh else ""
-            self._show_images(camera, map_image)
+            self._show_images(camera, trajectory_image)
             self.metrics_label.configure(
                 text=(
                     f"{state.backend} | {state.quality} | fps={state.fps:4.1f} | "
@@ -162,35 +168,51 @@ class MappingWindow:
         delay_ms = max(1, int(max(0.0, interval_s - elapsed) * 1000.0))
         self.root.after(delay_ms, self._tick)
 
-    def _show_images(self, camera: np.ndarray, map_image: np.ndarray) -> None:
+    def _show_images(self, camera: np.ndarray, trajectory_image: np.ndarray) -> None:
         camera_rgb = cv2.cvtColor(camera, cv2.COLOR_BGR2RGB)
-        camera_rgb = self._fit_to_width(camera_rgb, self.camera_preview_width)
+        camera_box = self._label_box(self.camera_label, self.camera_preview_size)
+        camera_rgb = self._fit_to_box(camera_rgb, *camera_box)
         self.last_camera_image = self._rgb_to_photo(camera_rgb)
 
         now = time.perf_counter()
-        refresh_map = (
-            self._cached_map_photo is None
-            or (now - self._last_map_refresh) >= (1.0 / self.map_refresh_hz)
+        trajectory_box = self._label_box(self.trajectory_label, self.trajectory_preview_size)
+        refresh_trajectory = (
+            self._cached_trajectory_photo is None
+            or trajectory_box != self._last_trajectory_box
+            or (now - self._last_trajectory_refresh) >= (1.0 / self.trajectory_refresh_hz)
         )
-        if refresh_map:
-            map_rgb = cv2.cvtColor(map_image, cv2.COLOR_BGR2RGB)
-            map_rgb = self._fit_to_width(map_rgb, self.map_preview_width)
-            self._cached_map_photo = self._rgb_to_photo(map_rgb)
-            self._last_map_refresh = now
-        self.last_map_image = self._cached_map_photo
+        if refresh_trajectory:
+            trajectory_rgb = cv2.cvtColor(trajectory_image, cv2.COLOR_BGR2RGB)
+            trajectory_rgb = self._fit_to_box(trajectory_rgb, *trajectory_box)
+            self._cached_trajectory_photo = self._rgb_to_photo(trajectory_rgb)
+            self._last_trajectory_refresh = now
+            self._last_trajectory_box = trajectory_box
+        self.last_trajectory_image = self._cached_trajectory_photo
 
         if not self.headless:
             self.camera_label.configure(image=self.last_camera_image, text="")
-            if self.last_map_image is not None:
-                self.map_label.configure(image=self.last_map_image, text="")
+            if self.last_trajectory_image is not None:
+                self.trajectory_label.configure(image=self.last_trajectory_image, text="")
 
     @staticmethod
-    def _fit_to_width(image: np.ndarray, width: int) -> np.ndarray:
+    def _fit_to_box(image: np.ndarray, width: int, height: int) -> np.ndarray:
         h, w = image.shape[:2]
-        if w == width:
+        width = max(64, int(width))
+        height = max(64, int(height))
+        scale = min(width / max(1, w), height / max(1, h))
+        target = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        if (w, h) == target:
             return image
-        scale = width / max(1, w)
-        return cv2.resize(image, (width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        interpolation = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+        return cv2.resize(image, target, interpolation=interpolation)
+
+    @staticmethod
+    def _label_box(label: tk.Label, fallback: tuple[int, int]) -> tuple[int, int]:
+        width = int(label.winfo_width())
+        height = int(label.winfo_height())
+        if width <= 8 or height <= 8:
+            return fallback
+        return width, height
 
     @staticmethod
     def _rgb_to_photo(image: np.ndarray) -> tk.PhotoImage:
@@ -201,4 +223,4 @@ class MappingWindow:
     def _initial_footer_text(self) -> str:
         if self.diagnostics:
             return " | ".join(self.diagnostics[:3])
-        return "Move the camera slowly. The red dot is the estimated current position."
+        return "Move the camera slowly. The red dot is the estimated current aircraft position."

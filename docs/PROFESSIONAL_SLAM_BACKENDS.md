@@ -1,8 +1,8 @@
-# Professional Mapping Backends
+# Professional Backend Notes
 
-This workspace is built for precision-first mapping and localization from the aircraft image stream. The runtime image source defaults to the saved RenesasAgent video configuration, usually an ESP32 MJPEG stream such as `http://192.168.10.20:81/stream`. The SDK `yueming_sdk` UDP 4211 `USER_RX` image source remains available with `--source-type sdk` for experiments that send compressed image bytes through the user-data channel. The built-in OpenCV stitched-mosaic path is a fallback for real aircraft frames when native SLAM is not installed.
+The main app is now trajectory-only. It reads the aircraft image stream and outputs a relative aircraft trajectory with OpenCV optical flow; it does not stitch frames into a map. The runtime image source still defaults to the saved RenesasAgent video configuration, usually an ESP32 MJPEG stream such as `http://192.168.10.20:81/stream`.
 
-## Backend Priority
+## Historical Precision Backends
 
 1. `orbslam3`
 
@@ -20,9 +20,9 @@ This workspace is built for precision-first mapping and localization from the ai
 
    Not full SLAM, but very useful for precise indoor localization. With calibrated camera intrinsics and known-size markers fixed in the environment, it gives metric pose directly and is a good high-confidence engineering baseline.
 
-5. `opencv_fallback`
+5. `optical_flow`
 
-   Lightweight relative visual-inertial fallback. It estimates frame-to-frame motion from tracked features, stitches frames into a growing mosaic map, and uses RA/ESP inertial telemetry when available to stabilize yaw/altitude display. It has no metric scale, no loop closure, and no global map optimization.
+   The current default. It estimates frame-to-frame motion from tracked features with pyramidal Lucas-Kanade optical flow, forward/backward consistency checks, and RANSAC affine filtering. It outputs only a relative trajectory.
 
 ## Required Precision Conditions
 
@@ -30,21 +30,21 @@ This workspace is built for precision-first mapping and localization from the ai
 - Prefer stereo, RGB-D, or camera + IMU if absolute scale matters.
 - Keep enough texture or fiducial markers in the scene.
 - Use loop closure for repeated scans of the same region.
-- Save maps and relocalize against them instead of rebuilding from scratch every run.
+- Use a SLAM backend only if you explicitly need persistent maps or relocalization.
 - Validate accuracy with measured ground truth, not only visual appearance.
 
 ## Commands
 
-Open the window with automatic backend selection and the saved aircraft video input:
+Open the optical-flow trajectory window with the saved aircraft video input:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --backend auto --source-type auto
+python D:\renesas_project\workspace-mapping\main.py --backend optical_flow --source-type auto
 ```
 
 Run against an explicit MJPEG stream:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --backend auto --source-type mjpeg --source-url http://192.168.10.20:81/stream
+python D:\renesas_project\workspace-mapping\main.py --backend optical_flow --source-type mjpeg --source-url http://192.168.10.20:81/stream
 ```
 
 Run explicit ArUco metric localization after calibration:
@@ -67,11 +67,11 @@ python D:\renesas_project\workspace-mapping\main.py `
   --source-type auto
 ```
 
-If a requested backend is missing, the program fails clearly. It does not silently pretend that the fallback mosaic is precision SLAM.
+If a requested professional backend is missing, the program fails clearly. The default runtime uses the optical-flow trajectory backend.
 
 ## Inertial Telemetry
 
-The app now polls the RA/ESP telemetry channel while mapping:
+The app can poll the RA/ESP telemetry channel while tracking:
 
 ```text
 UDP 4210 MFTEL1 -> roll/pitch/yaw, gyro, accel, altitude, vertical speed
@@ -91,7 +91,7 @@ python main.py --telemetry-host 192.168.10.20 --telemetry-port 4210 --telemetry-
 python main.py --no-telemetry
 ```
 
-The built-in fallback consumes fresh yaw/gyro/altitude samples for map stabilization and status display. A full ORB-SLAM3 visual-inertial deployment still needs the native ORB-SLAM3 process or ROS bridge to receive synchronized camera frames and IMU samples.
+The optical-flow backend consumes fresh yaw/gyro/altitude samples for trajectory status and yaw stabilization hints. A full ORB-SLAM3 visual-inertial deployment still needs the native ORB-SLAM3 process or ROS bridge to receive synchronized camera frames and IMU samples.
 
 ## Calibration Workflow
 
@@ -133,4 +133,4 @@ GitHub API screening covered 11,528 related repositories across SLAM, visual odo
 - DPVO: https://github.com/princeton-vl/DPVO
 - OpenCV ArUco / ChArUco: https://docs.opencv.org/4.x/d5/dae/tutorial_aruco_detection.html
 
-The product decision is not "one magic algorithm". It is a backend ladder: use the best installed precision backend, keep ArUco metric localization for measurable indoor precision, and keep OpenCV stitched mosaic as a runnable visual-map fallback.
+The current product decision is simple: use the optical-flow trajectory path for the live app, and treat full SLAM backends as optional future precision work only when mapping becomes necessary again.

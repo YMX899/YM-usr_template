@@ -42,6 +42,13 @@ class BackendConfig:
     dpvo_entry: str = ""
     force_external: bool = False
     fallback_ok: bool = True
+    trajectory_config: Path | None = None
+    optical_flow_target_width: int = 320
+    optical_flow_max_track_error: float = 1.2
+    freeze_yaw_rate_dps: float = 80.0
+    attenuate_yaw_rate_dps: float = 40.0
+    freeze_angular_rate_dps: float = 120.0
+    attenuate_angular_rate_dps: float = 60.0
 
 
 def load_camera_calibration(path: str | Path) -> CameraCalibration:

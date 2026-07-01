@@ -19,7 +19,7 @@ def main() -> None:
         _write_fake_sdk(tmp_path)
         env = os.environ.copy()
         env["PYTHONPATH"] = str(tmp_path) + os.pathsep + env.get("PYTHONPATH", "")
-        map_path = ROOT / "output" / "sdk_image_map.png"
+        trajectory_path = ROOT / "output" / "sdk_image_trajectory.png"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -34,8 +34,8 @@ def main() -> None:
                 "24",
                 "--fps",
                 "15",
-                "--save-map",
-                str(map_path),
+                "--save-trajectory",
+                str(trajectory_path),
             ],
             cwd=str(ROOT),
             env=env,
@@ -50,17 +50,17 @@ def main() -> None:
     required = [
         "FAKE_SDK_CONNECT",
         "FAKE_SDK_CLOSE",
-        "MAPPING_SMOKE_OK",
+        "TRAJECTORY_SMOKE_OK",
         "BACKEND_SELECTED",
-        "BACKEND opencv_fallback",
+        "BACKEND optical_flow",
         "BACKEND_WARNING",
         "PATH_POINTS",
     ]
     for token in required:
         if token not in proc.stdout:
             raise SystemExit(f"missing {token}")
-    if not map_path.exists() or map_path.stat().st_size < 1000:
-        raise SystemExit("map output was not generated")
+    if not trajectory_path.exists() or trajectory_path.stat().st_size < 1000:
+        raise SystemExit("trajectory output was not generated")
     match = re.search(r"PATH_POINTS\s+(\d+)", proc.stdout)
     if not match or int(match.group(1)) <= 1:
         raise SystemExit("SDK image frames did not produce a trajectory")

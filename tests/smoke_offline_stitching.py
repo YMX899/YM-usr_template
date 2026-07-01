@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from experiments.offline_stitching.pipeline import create_session_dir, save_frame, stitch_saved_session
-from tests.smoke_mjpeg_mosaic import _make_frames
+from tests.smoke_mjpeg_trajectory import _make_frames
 
 
 def main() -> None:

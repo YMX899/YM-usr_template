@@ -1,8 +1,10 @@
-# Workspace Mapping
+# Workspace Trajectory
 
-`workspace-建图` is translated as `workspace-mapping`.
+`workspace-mapping` now runs as a trajectory-only aircraft visual tracker. It no longer builds or stitches a map in the main app. `main.py` reads the aircraft image stream, estimates relative motion with OpenCV pyramidal Lucas-Kanade optical flow plus RANSAC affine filtering, and displays/saves the aircraft trajectory.
 
-This workspace opens a local mapping window from `main.py`. The left side shows aircraft image frames, and the right side shows a stitched visual map with the current camera footprint and trajectory.
+The left side of the window shows the aircraft camera frame with tracked optical-flow vectors. The right side shows the estimated relative trajectory.
+
+## Frame Sources
 
 The default runtime image source is `auto`. It first reads the saved RenesasAgent camera setting from:
 
@@ -26,38 +28,34 @@ local    local camera index or video file through OpenCV
 sdk      yueming_sdk UDP 4211 USER_RX image bytes
 ```
 
-The SDK source is still available for experiments that send compressed image bytes through `yueming_sdk.receive_data()`. For large images, the sender should split a JPEG frame into chunks. This workspace accepts the optional `RAIMG1` chunk header:
+The SDK source accepts compressed image bytes through `yueming_sdk.receive_data()`. For large images, the sender should split a JPEG frame into chunks. This workspace accepts the optional `RAIMG1` chunk header:
 
 ```text
 RAIMG1 + frame_id:u16 + chunk_index:u16 + total_chunks:u16 + jpeg_payload_chunk
 ```
 
-## Backend Selection
+## Trajectory Backend
+
+The default backend is `optical_flow`.
 
 ```text
-auto backend
-  -> ORB-SLAM3 visual-inertial if configured
-  -> RTAB-Map if installed
-  -> DROID-SLAM / DPVO if configured
-  -> ArUco metric localization if camera calibration exists
-  -> OpenCV stitched-mosaic fallback only when nothing professional is available
+auto/opencv_fallback/optical_flow
+  -> OpenCV Shi-Tomasi features
+  -> pyramidal Lucas-Kanade sparse optical flow
+  -> forward/backward consistency filtering
+  -> RANSAC partial-affine motion estimation
+  -> relative aircraft trajectory output
 ```
 
-The OpenCV fallback now builds a visual mosaic map from real frames and consumes RA/ESP inertial telemetry when available. It is still relative-only: no metric scale, no loop closure, and no global map optimization.
+This is relative-only: monocular optical flow does not provide absolute metric scale, loop closure, or a global map by itself.
 
 ## Inertial Telemetry
 
-During mapping, the app polls RA/ESP telemetry:
+The app can still poll RA/ESP telemetry and reflect fresh yaw/altitude samples in the trajectory state:
 
 ```text
 UDP 4210 MFTEL1 -> roll/pitch/yaw, gx/gy/gz, ax/ay/az, altitude, vertical speed
 HTTP /api/overview -> fallback telemetry source
-```
-
-The telemetry host is inferred from the video URL by default. Override it when needed:
-
-```powershell
-python main.py --telemetry-host 192.168.10.20 --telemetry-port 4210 --telemetry-hz 20
 ```
 
 Telemetry is logged to `output/inertial_telemetry.csv` unless disabled:
@@ -66,153 +64,79 @@ Telemetry is logged to `output/inertial_telemetry.csv` unless disabled:
 python main.py --no-telemetry
 ```
 
-## Run With Aircraft Image Link
+## Synchronized Capture And Straight Optimization
+
+Record handheld camera frames and ESP32 IMU samples with shared host timestamps:
+
+```powershell
+python tools\capture_synced_camera_imu.py --source-type mjpeg --source-url http://10.207.172.44:81/stream --telemetry-host 10.207.172.44 --telemetry-port 4210 --telemetry-hz 80 --duration 25 --session-name handheld_test
+```
+
+The capture writes `frames/`, `imu.csv`, `sync.csv`, and `metadata.json` under `output\synced_capture\<session>`.
+
+For a nose-forward straight handheld run, replay the session and search optical-flow settings:
+
+```powershell
+python tools\optimize_straight_trajectory.py --session-dir output\synced_capture\handheld_test --coarse-step 5 --refine-top 3
+```
+
+The optimizer writes `candidate_scores.csv`, `best_config.json`, and `trajectory_compare.png`. Use the selected config in the live app:
+
+```powershell
+python main.py --source-type mjpeg --source-url http://10.207.172.44:81/stream --telemetry-host 10.207.172.44 --telemetry-port 4210 --trajectory-config output\synced_capture\handheld_test\straight_optimization\best_config.json
+```
+
+For a handheld loop with in-place roll/yaw, translation, and return near the origin, use the loop optimizer:
+
+```powershell
+python tools\optimize_loop_trajectory.py --session-dir output\synced_capture\handheld_test
+```
+
+It writes `loop_optimization\candidate_scores.csv`, `loop_optimization\best_config.json`, `loop_optimization\trajectory_compare.png`, and `loop_optimization\trajectory_timeline.png`. Add `--wide-search` when a new scene needs a broader but slower grid search.
+
+Use the loop config live:
+
+```powershell
+python main.py --source-type mjpeg --source-url http://10.207.172.44:81/stream --telemetry-host 10.207.172.44 --telemetry-port 4210 --trajectory-config output\synced_capture\handheld_test\loop_optimization\best_config.json
+```
+
+## Run
 
 Default connection using the saved RenesasAgent video source:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --source-type auto
+python main.py --source-type auto
 ```
 
 Manual MJPEG stream:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --source-type mjpeg --source-url http://192.168.10.20:81/stream
+python main.py --source-type mjpeg --source-url http://192.168.10.20:81/stream
 ```
 
 Manual SDK USER_RX source:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --source-type sdk --esp-host 192.168.4.1 --esp-port 4211 --local-port 0
+python main.py --source-type sdk --esp-host 192.168.4.1 --esp-port 4211 --local-port 0
 ```
 
-Headless smoke style run against the SDK stream:
+Headless smoke-style run:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --headless --frames 36 --source-type auto
+python main.py --headless --frames 36 --source-type auto
 ```
 
-Save a final map image:
+Save the final trajectory image:
 
 ```powershell
-python D:\renesas_project\workspace-mapping\main.py --headless --frames 60 --source-type auto --save-map D:\renesas_project\workspace-mapping\output\map.png
+python main.py --headless --frames 60 --source-type auto --save-trajectory output\trajectory.png
 ```
 
-## Offline High-Quality Stitching Experiment
+`--save-map` remains as a deprecated alias for old scripts, but it now saves the same trajectory image.
 
-If real-time stitching quality is not enough, use the separate offline experiment flow. It first saves source frames to disk, then stitches them offline from the saved images:
+## Notes
 
-Capture a session:
-
-```powershell
-python -m experiments.offline_stitching.capture_session `
-  --source-type auto `
-  --frames 120 `
-  --sample-every 2 `
-  --session-name aircraft_run
-```
-
-This creates a new folder under `output/offline_sessions/` and saves every selected frame as a JPEG before any stitching happens.
-
-Build an offline panorama from the saved images:
-
-```powershell
-python -m experiments.offline_stitching.stitch_session `
-  --session-dir D:\renesas_project\workspace-mapping\output\offline_sessions\aircraft_run_YYYYMMDD_HHMMSS `
-  --max-frames 30 `
-  --min-blur-score 45 `
-  --max-similarity 0.985
-```
-
-This experimental path uses OpenCV scan-mode stitching settings inspired by the official GitHub stitching pipeline: save-first capture, keyframe filtering, seam estimation, and multi-image blending for better offline results than the lightweight live fallback.
-
-## Precision Mode
-
-For real precision, do not rely on the fallback. Use one of these:
-
-- `--backend orbslam3` with ORB-SLAM3 executable, vocabulary, and camera settings.
-- `--backend rtabmap` with RTAB-Map installed.
-- `--backend droidslam` or `--backend dpvo` with GPU-ready deep SLAM environments.
-- `--backend aruco_metric` with a calibrated camera and known-size ArUco markers visible in the aircraft image stream.
-
-Example ArUco metric localization from the aircraft image stream:
-
-```powershell
-python D:\renesas_project\workspace-mapping\main.py `
-  --backend aruco_metric `
-  --camera-config D:\renesas_project\workspace-mapping\config\camera.yaml `
-  --source-type auto
-```
-
-Example ORB-SLAM3 visual-inertial configuration:
-
-```powershell
-python D:\renesas_project\workspace-mapping\main.py `
-  --backend orbslam3 `
-  --orbslam3-bin D:\slam\ORB_SLAM3\Examples\Monocular-Inertial\mono_inertial.exe `
-  --orbslam3-vocab D:\slam\ORB_SLAM3\Vocabulary\ORBvoc.txt `
-  --orbslam3-imu-settings D:\renesas_project\workspace-mapping\config\orbslam3_visual_inertial.yaml `
-  --source-type auto `
-  --telemetry-host 192.168.10.20
-```
-
-If a requested professional backend is missing, the program fails with a clear diagnostic. It will not silently downgrade a precision request to optical flow.
-
-## Calibration
-
-Generate a printable ChArUco board:
-
-```powershell
-python tools\generate_charuco_board.py --output output\charuco_board.png
-```
-
-Calibrate the same camera/lens used by the aircraft image stream:
-
-```powershell
-python tools\calibrate_camera.py --source camera --source-value 0 --output config\camera.yaml --samples 35
-```
-
-Generate an ArUco marker:
-
-```powershell
-python tools\generate_aruco_marker.py --id 0 --output output\aruco_marker_0.png
-```
-
-Measure the printed marker side length and set `marker_length_m` in `config/camera.yaml`.
-
-## Files
-
-```text
-workspace-mapping/
-  main.py
-  mapping_app/
-    backends/
-      base.py
-      factory.py
-      aruco_metric.py
-      external.py
-    config.py
-    sources.py        # MJPEG/snapshot/RTSP/local/SDK frame sources
-    ui.py
-    visual_odometry.py
-  config/
-    camera.example.yaml
-  docs/
-    PROFESSIONAL_SLAM_BACKENDS.md
-  tools/
-    generate_charuco_board.py
-    generate_aruco_marker.py
-    calibrate_camera.py
-  tests/
-    smoke_mapping.py
-    smoke_aruco_metric.py
-```
-
-The upper-computer Code page only needs to run `main.py`. All other files are normal Python modules imported by `main.py`.
-
-## Accuracy Notes
-
+- The main app does not build a stitched map anymore.
 - A monocular aircraft camera alone cannot provide reliable absolute scale.
-- For precise localization, use calibrated stereo/RGB-D/IMU, or calibrated fiducials with known physical size.
-- Fast rotation, blank floors, motion blur, rolling shutter, and lighting jumps hurt visual localization.
-- Validate precision against measured ground truth. A nice-looking trajectory is not proof of accuracy.
+- Fast rotation, blank floors, motion blur, rolling shutter, and lighting jumps can hurt optical-flow tracking.
+- Validate the trajectory against measured ground truth when accuracy matters.

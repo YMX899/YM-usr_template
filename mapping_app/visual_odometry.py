@@ -1,164 +1,118 @@
 from __future__ import annotations
 
 import math
-import threading
 import time
 from typing import Any
 
 import cv2
 import numpy as np
 
-from .backends.base import BackendAvailability, MappingState
-from experiments.offline_stitching.pipeline import (
-    _build_ecc_candidates,
-    auto_crop_panorama,
-)
+from .backends.base import BackendAvailability, MappingState, draw_status_overlay
 
 
-class VisualOdometryMapper:
-    """OpenCV image-mosaic fallback mapper.
+class OpticalFlowTrajectoryMapper:
+    """Relative aircraft trajectory from robust sparse optical flow.
 
-    This backend is still relative-only and has no loop closure, but it builds
-    a real stitched image mosaic instead of drawing only an optical-flow path.
+    The tracker uses Shi-Tomasi corners, pyramidal Lucas-Kanade optical flow,
+    forward/backward consistency filtering, and RANSAC affine estimation. It
+    intentionally does not stitch frames or build a map.
     """
 
-    name = "opencv_fallback"
-    precision_label = "visual mosaic map fallback; relative scale, no loop closure"
+    name = "optical_flow"
+    precision_label = "PyrLK optical-flow aircraft trajectory; relative scale"
 
     def __init__(
         self,
         *,
-        map_size: int = 520,
-        pixels_to_map: float = 0.75,
-        max_points: int = 220,
-        min_points: int = 45,
-        mosaic_size: int = 2400,
-        history_limit: int = 9,
-        recompose_interval: int = 30,
-        target_width: int = 480,
-        align_interval: int = 5,
-        mosaic_interval: int = 4,
-        high_quality_interval: int = 90,
+        trajectory_size: int = 560,
+        target_width: int = 320,
+        max_points: int = 650,
+        min_points: int = 55,
+        redetect_below: int = 260,
+        max_track_error: float = 1.2,
+        suppress_grid_features: bool = True,
+        freeze_yaw_rate_dps: float = 80.0,
+        attenuate_yaw_rate_dps: float = 40.0,
+        freeze_angular_rate_dps: float = 120.0,
+        attenuate_angular_rate_dps: float = 60.0,
     ) -> None:
-        self.map_size = int(map_size)
-        self.pixels_to_map = float(pixels_to_map)
-        self.max_points = int(max_points)
-        self.min_points = int(min_points)
-        self.mosaic_size = int(max(1200, mosaic_size))
-        self.history_limit = int(max(4, history_limit))
-        self.recompose_interval = int(max(1, recompose_interval))
+        self.trajectory_size = int(max(320, trajectory_size))
         self.target_width = int(max(320, target_width))
-        self.align_interval = int(max(1, align_interval))
-        self.mosaic_interval = int(max(1, mosaic_interval))
-        self.high_quality_interval = int(max(self.recompose_interval, high_quality_interval))
+        self.max_points = int(max(80, max_points))
+        self.min_points = int(max(12, min_points))
+        self.redetect_below = int(max(self.min_points, redetect_below))
+        self.max_track_error = float(max_track_error)
+        self.suppress_grid_features = bool(suppress_grid_features)
+        self.freeze_yaw_rate_dps = float(max(1.0, freeze_yaw_rate_dps))
+        self.attenuate_yaw_rate_dps = float(max(0.5, min(self.freeze_yaw_rate_dps, attenuate_yaw_rate_dps)))
+        self.freeze_angular_rate_dps = float(max(1.0, freeze_angular_rate_dps))
+        self.attenuate_angular_rate_dps = float(
+            max(0.5, min(self.freeze_angular_rate_dps, attenuate_angular_rate_dps))
+        )
+        self.feature_params: dict[str, Any] = {
+            "maxCorners": self.max_points,
+            "qualityLevel": 0.018,
+            "minDistance": 9,
+            "blockSize": 7,
+        }
+        self.lk_params: dict[str, Any] = {
+            "winSize": (31, 31),
+            "maxLevel": 4,
+            "criteria": (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 32, 0.01),
+            "flags": 0,
+            "minEigThreshold": 1e-4,
+        }
         self.prev_gray: np.ndarray | None = None
-        self.prev_align_gray: np.ndarray | None = None
         self.prev_points: np.ndarray | None = None
         self.frame_size: tuple[int, int] | None = None
-        self.current_to_mosaic = np.eye(3, dtype=np.float64)
+        self.world_from_current = np.eye(3, dtype=np.float64)
+        self.reference_center: tuple[float, float] | None = None
         self.reference_yaw_rad: float | None = None
         self.last_yaw_rad: float | None = None
         self.last_altitude_m: float | None = None
         self.last_telemetry_summary = ""
-        self.mosaic = np.full((self.mosaic_size, self.mosaic_size, 3), 242, dtype=np.uint8)
-        self.mosaic_weight = np.zeros((self.mosaic_size, self.mosaic_size), dtype=np.uint8)
-        self.mosaic_confidence = np.zeros((self.mosaic_size, self.mosaic_size), dtype=np.float32)
-        self.live_panorama = np.full((self.map_size, self.map_size, 3), 242, dtype=np.uint8)
-        self.live_variant = "booting"
-        self.live_explored_pixels = 0
-        self.frame_history: list[np.ndarray] = []
-        self.transform_history: list[np.ndarray] = []
-        self._pending_history_transform = np.eye(3, dtype=np.float64)
-        self._hq_lock = threading.Lock()
-        self._hq_thread: threading.Thread | None = None
-        self._hq_result: tuple[np.ndarray, str, int] | None = None
-        self._hq_generation = 0
-        self._last_hq_request_frame = -10_000
-        self._frame_confidence_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._quality_mask_cache: np.ndarray | None = None
-        self._quality_pixels_cache = 0
-        self._quality_bounds_cache: tuple[int, int, int, int] | None = None
-        self._quality_dirty = True
+        self.last_motion_confidence = 1.0
+        self.last_imu_delta_yaw = 0.0
+        self.last_turn_mode = "track"
         self.state = self._new_state("waiting for first frame")
         self._last_time = time.perf_counter()
-        self.feature_params: dict[str, Any] = {
-            "maxCorners": self.max_points,
-            "qualityLevel": 0.01,
-            "minDistance": 8,
-            "blockSize": 7,
-        }
-        self.lk_params: dict[str, Any] = {
-            "winSize": (21, 21),
-            "maxLevel": 2,
-            "criteria": (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 18, 0.03),
-        }
 
     def reset(self) -> None:
         self.prev_gray = None
-        self.prev_align_gray = None
         self.prev_points = None
         self.frame_size = None
-        self.current_to_mosaic = np.eye(3, dtype=np.float64)
+        self.world_from_current = np.eye(3, dtype=np.float64)
+        self.reference_center = None
         self.reference_yaw_rad = None
         self.last_yaw_rad = None
         self.last_altitude_m = None
         self.last_telemetry_summary = ""
-        self.mosaic = np.full((self.mosaic_size, self.mosaic_size, 3), 242, dtype=np.uint8)
-        self.mosaic_weight = np.zeros((self.mosaic_size, self.mosaic_size), dtype=np.uint8)
-        self.mosaic_confidence = np.zeros((self.mosaic_size, self.mosaic_size), dtype=np.float32)
-        self.live_panorama = np.full((self.map_size, self.map_size, 3), 242, dtype=np.uint8)
-        self.live_variant = "booting"
-        self.live_explored_pixels = 0
-        self.frame_history = []
-        self.transform_history = []
-        self._pending_history_transform = np.eye(3, dtype=np.float64)
-        with self._hq_lock:
-            self._hq_generation += 1
-            self._hq_result = None
-            self._last_hq_request_frame = -10_000
-        self._frame_confidence_cache.clear()
-        self._invalidate_quality_cache()
-        self.state = self._new_state("mosaic reset; waiting for first frame")
+        self.last_motion_confidence = 1.0
+        self.last_imu_delta_yaw = 0.0
+        self.last_turn_mode = "track"
+        self.state = self._new_state("trajectory reset; waiting for first frame")
         self._last_time = time.perf_counter()
 
     def availability(self) -> BackendAvailability:
-        return BackendAvailability(self.name, True, "OpenCV mosaic fallback is always available")
+        return BackendAvailability(self.name, True, "OpenCV PyrLK optical flow is always available")
 
     def close(self) -> None:
-        with self._hq_lock:
-            self._hq_generation += 1
-            self._hq_result = None
         return None
 
     def update(self, frame: np.ndarray, telemetry: object | None = None) -> tuple[np.ndarray, np.ndarray, MappingState]:
         frame = self._resize_frame(frame)
         self._update_telemetry_state(telemetry)
-        frame_index = self.state.frame_index
-        build_map_this_frame = (
-            frame_index == 0
-            or (frame_index % self.mosaic_interval) == 0
-            or (frame_index % self.recompose_interval) == 0
-        )
-        align_this_frame = frame_index > 0 and (frame_index % self.align_interval) == 0
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        align_gray = self._quick_align_gray(frame)
-        map_frame = self._prepare_map_frame(frame) if build_map_this_frame else None
+        gray = self._preprocess_gray(frame)
         debug = frame.copy()
 
         if self.prev_gray is None:
-            first_map_frame = map_frame if map_frame is not None else self._prepare_map_frame(frame)
-            self._initialize_mosaic(first_map_frame)
+            self.frame_size = (frame.shape[1], frame.shape[0])
+            self.reference_center = (frame.shape[1] * 0.5, frame.shape[0] * 0.5)
             self.prev_gray = gray
-            self.prev_align_gray = align_gray
             self.prev_points = self._detect_features(gray)
-            self.frame_history = [first_map_frame.copy()]
-            self.transform_history = [np.eye(3, dtype=np.float64)]
-            self._pending_history_transform = np.eye(3, dtype=np.float64)
-            self._refresh_live_panorama(force=True)
             self.state.tracked_points = int(0 if self.prev_points is None else len(self.prev_points))
             self.state.frame_index += 1
-            self.state.status = "mosaic initialized"
+            self.state.status = "trajectory initialized"
             self._update_fps()
             self._draw_overlay(debug)
             return debug, self.render_map(), self.state
@@ -166,142 +120,407 @@ class VisualOdometryMapper:
         if self.prev_points is None or len(self.prev_points) < self.min_points:
             self.prev_points = self._detect_features(self.prev_gray)
 
-        motion = (0.0, 0.0)
-        good_new = np.empty((0, 2), dtype=np.float32)
-        good_old = np.empty((0, 2), dtype=np.float32)
-        frame_transform = np.eye(3, dtype=np.float64)
-        inliers = 0
-        if self.prev_points is not None and len(self.prev_points) > 0:
-            next_points, status, _err = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray,
-                gray,
-                self.prev_points,
-                None,
-                **self.lk_params,
-            )
-            if next_points is not None and status is not None:
-                valid = status.reshape(-1) == 1
-                good_new = next_points.reshape(-1, 2)[valid]
-                good_old = self.prev_points.reshape(-1, 2)[valid]
-                motion = self._robust_motion(good_old, good_new)
-                frame_transform, inliers = self._estimate_prev_to_current_transform(good_old, good_new, motion)
+        old_points, new_points, track_errors = self._track_points(self.prev_gray, gray, self.prev_points)
+        delta_yaw = self._consume_inertial_delta_yaw(telemetry)
+        compensated_old = self._rotate_points_around_center(old_points, delta_yaw)
+        motion = self._robust_motion(compensated_old, new_points)
+        residual_transform, inliers, residual_spread = self._estimate_prev_to_current_transform(
+            compensated_old,
+            new_points,
+            motion,
+        )
+        self.last_motion_confidence = self._motion_confidence(
+            residual_spread=residual_spread,
+            inliers=inliers,
+            tracked=len(new_points),
+            delta_yaw=delta_yaw,
+        )
+        turn_scale, turn_mode = self._turn_translation_scale(
+            telemetry=telemetry,
+            delta_yaw=delta_yaw,
+            residual_spread=residual_spread,
+        )
+        self.last_turn_mode = turn_mode
+        translation_scale = self.last_motion_confidence * turn_scale
+        if inliers < max(8, self.min_points // 3):
+            fallback = self._phase_correlation_transform(self.prev_gray, gray)
+            residual_transform = self._blend_translation(residual_transform, fallback, visual_weight=0.25)
+        if turn_mode in {"freeze", "unstable"}:
+            residual_transform = np.eye(3, dtype=np.float64)
+        elif turn_mode == "attenuate":
+            residual_transform = self._blend_linear_toward_identity(residual_transform, turn_scale)
+        residual_transform[0, 2] *= translation_scale
+        residual_transform[1, 2] *= translation_scale
+        frame_transform = residual_transform
+        if abs(delta_yaw) > 1e-6:
+            frame_transform = residual_transform @ self._centered_rotation_matrix(delta_yaw)
 
-        if align_this_frame and self.prev_align_gray is not None:
-            align_scale = frame.shape[1] / max(1, align_gray.shape[1])
-            ecc_transform = self._estimate_fast_ecc_transform(self.prev_align_gray, align_gray, scale=align_scale)
-            ecc_motion = math.hypot(float(ecc_transform[0, 2]), float(ecc_transform[1, 2]))
-            if ecc_motion <= 28.0:
-                frame_transform = self._blend_live_transform(frame_transform, ecc_transform)
-
-        frame_transform = self._apply_inertial_rotation_hint(frame_transform, telemetry)
-
+        previous_xy = (self.state.x, self.state.y)
         self._integrate_transform(frame_transform)
-        if build_map_this_frame and map_frame is not None:
-            self._blend_frame_into_mosaic(map_frame)
-        self._update_pose_from_transform(motion)
-        self._pending_history_transform = frame_transform @ self._pending_history_transform
-        if build_map_this_frame and map_frame is not None:
-            self._append_live_history(
-                map_frame,
-                self._pending_history_transform,
-                force=(frame_index % self.recompose_interval) == 0,
-            )
-            self._pending_history_transform = np.eye(3, dtype=np.float64)
-        else:
-            self._apply_high_quality_result()
-        self._draw_tracks(debug, good_old, good_new)
+        self._update_pose(previous_xy)
+
+        self._draw_tracks(debug, old_points, new_points, track_errors)
         self.prev_gray = gray
-        self.prev_align_gray = align_gray
-        if len(good_new) < self.min_points:
-            self.prev_points = self._detect_features(gray)
-        else:
-            self.prev_points = good_new.reshape(-1, 1, 2).astype(np.float32)
+        self.prev_points = self._refresh_features(gray, new_points)
         self.state.tracked_points = int(0 if self.prev_points is None else len(self.prev_points))
         self.state.frame_index += 1
-        self.state.last_motion = motion
-        explored = self._quality_pixels()
         imu_suffix = f"; {self.last_telemetry_summary}" if self.last_telemetry_summary else ""
         self.state.status = (
-            f"live best-map {self.live_variant}; inliers={inliers} explored={self.live_explored_pixels // 1000}k px"
-            f"; fallback={explored // 1000}k px{imu_suffix}"
+            f"optical flow inliers={inliers} tracked={self.state.tracked_points}"
+            f" conf={self.last_motion_confidence:.2f} turn={self.last_turn_mode}"
+            f" path={len(self.state.trajectory)}{imu_suffix}"
         )
         self._update_fps()
         self._draw_overlay(debug)
         return debug, self.render_map(), self.state
 
     def render_map(self) -> np.ndarray:
-        if self.live_panorama is not None and self.live_panorama.size > 0 and self.live_explored_pixels > 0:
-            return self.live_panorama.copy()
-        stable = self._quality_mask()
-        x0, y0, x1, y1 = self._active_bounds(margin=90)
-        cropped = self.mosaic[y0:y1, x0:x1].copy()
-        stable_crop = stable[y0:y1, x0:x1]
-        cropped[~stable_crop] = 242
-        self._draw_mosaic_guides(cropped, offset=(x0, y0))
-        self._draw_map_overlay(cropped, offset=(x0, y0))
-        return cropped
+        return self.render_trajectory()
+
+    def render_trajectory(self) -> np.ndarray:
+        size = self.trajectory_size
+        canvas = np.full((size, size, 3), 248, dtype=np.uint8)
+        center = (size // 2, size // 2)
+        for x in range(0, size, 40):
+            cv2.line(canvas, (x, 0), (x, size), (224, 231, 239), 1)
+        for y in range(0, size, 40):
+            cv2.line(canvas, (0, y), (size, y), (224, 231, 239), 1)
+        cv2.line(canvas, (center[0], 0), (center[0], size), (186, 199, 214), 1)
+        cv2.line(canvas, (0, center[1]), (size, center[1]), (186, 199, 214), 1)
+
+        points = [self._trajectory_to_canvas(x, y, size) for x, y in self.state.trajectory]
+        if len(points) > 1:
+            cv2.polylines(canvas, [np.asarray(points, dtype=np.int32)], False, (52, 112, 202), 3, cv2.LINE_AA)
+        if points:
+            cv2.circle(canvas, points[0], 6, (80, 150, 80), -1, cv2.LINE_AA)
+        pos = self._trajectory_to_canvas(self.state.x, self.state.y, size)
+        cv2.circle(canvas, pos, 9, (24, 42, 225), -1, cv2.LINE_AA)
+        heading_end = (
+            int(pos[0] + 28 * math.cos(self.state.heading)),
+            int(pos[1] - 28 * math.sin(self.state.heading)),
+        )
+        cv2.line(canvas, pos, heading_end, (24, 42, 225), 2, cv2.LINE_AA)
+
+        cv2.putText(canvas, "Aircraft trajectory", (16, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (34, 47, 63), 2, cv2.LINE_AA)
+        cv2.putText(
+            canvas,
+            self.state.status[:62],
+            (16, 57),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (76, 88, 106),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas,
+            f"x={self.state.x:+.1f}px y={self.state.y:+.1f}px fps={self.state.fps:.1f}",
+            (16, size - 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (74, 85, 104),
+            1,
+            cv2.LINE_AA,
+        )
+        return canvas
 
     def _new_state(self, status: str) -> MappingState:
         return MappingState(
             backend=self.name,
-            mode="mosaic_fallback",
+            mode="trajectory_only",
             quality=self.precision_label,
             status=status,
-            warning="relative-only mosaic, no metric scale or loop closure",
+            warning="relative optical-flow trajectory; no metric scale without calibration/sensor fusion",
             metric_scale=False,
-            pose_source="opencv_lk_affine_mosaic",
+            pose_source="opencv_pyrlk_ransac_trajectory",
         )
-
-    def _initialize_mosaic(self, frame: np.ndarray) -> None:
-        height, width = frame.shape[:2]
-        self.frame_size = (width, height)
-        cx = self.mosaic_size * 0.5 - width * 0.5
-        cy = self.mosaic_size * 0.5 - height * 0.5
-        self.current_to_mosaic = np.asarray([[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
-        self._blend_frame_into_mosaic(frame)
-        self.state.x = 0.0
-        self.state.y = 0.0
-        self.state.heading = 0.0
-        self.state.trajectory = [(0.0, 0.0)]
 
     def _resize_frame(self, frame: np.ndarray) -> np.ndarray:
         if frame is None or frame.size == 0:
             return np.zeros((360, 640, 3), dtype=np.uint8)
         height, width = frame.shape[:2]
-        target_width = self.target_width
-        if width == target_width:
+        if width == self.target_width:
             return frame
-        scale = target_width / max(1, width)
-        return cv2.resize(frame, (target_width, int(height * scale)), interpolation=cv2.INTER_AREA)
+        scale = self.target_width / max(1, width)
+        interpolation = cv2.INTER_LINEAR if scale > 1.0 else cv2.INTER_AREA
+        return cv2.resize(frame, (self.target_width, max(1, int(height * scale))), interpolation=interpolation)
 
-    def _detect_features(self, gray: np.ndarray) -> np.ndarray | None:
-        return cv2.goodFeaturesToTrack(gray, mask=None, **self.feature_params)
+    @staticmethod
+    def _preprocess_gray(frame: np.ndarray) -> np.ndarray:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+        return cv2.GaussianBlur(gray, (3, 3), 0)
+
+    def _detect_features(self, gray: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray | None:
+        quality_mask = self._feature_quality_mask(gray)
+        if mask is not None:
+            quality_mask = cv2.bitwise_and(quality_mask, mask)
+        points = cv2.goodFeaturesToTrack(gray, mask=quality_mask, **self.feature_params)
+        if points is None or len(points) == 0:
+            return None
+        return self._filter_feature_points(gray, points)
+
+    def _feature_quality_mask(self, gray: np.ndarray) -> np.ndarray:
+        mask = np.full(gray.shape, 255, dtype=np.uint8)
+        border = max(6, min(gray.shape[:2]) // 48)
+        mask[:border, :] = 0
+        mask[-border:, :] = 0
+        mask[:, :border] = 0
+        mask[:, -border:] = 0
+
+        if not self.suppress_grid_features:
+            return mask
+
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        abs_gx = np.abs(gx)
+        abs_gy = np.abs(gy)
+        strong_x = abs_gx > max(8.0, float(np.percentile(abs_gx, 88)))
+        strong_y = abs_gy > max(8.0, float(np.percentile(abs_gy, 88)))
+
+        width = gray.shape[1]
+        height = gray.shape[0]
+        grid_mask = np.zeros(gray.shape, dtype=np.uint8)
+        line_mask = self._long_axis_line_mask(strong_x, strong_y)
+        if line_mask is not None:
+            grid_mask[line_mask > 0] = 255
+        block_mask = self._periodic_block_boundary_mask(abs_gx, abs_gy)
+        if block_mask is not None:
+            grid_mask[block_mask > 0] = 255
+        if np.any(grid_mask):
+            radius = max(3, int(round(min(width, height) / 150)))
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (radius * 2 + 1, radius * 2 + 1))
+            grid_mask = cv2.dilate(grid_mask, kernel, iterations=1)
+            mask[grid_mask > 0] = 0
+
+        texture = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
+        texture_energy = cv2.blur(np.abs(texture), (9, 9))
+        texture_threshold = max(1.8, float(np.percentile(texture_energy, 38)))
+        mask[texture_energy < texture_threshold] = 0
+        return mask
+
+    def _long_axis_line_mask(self, strong_x: np.ndarray, strong_y: np.ndarray) -> np.ndarray | None:
+        height, width = strong_x.shape[:2]
+        edges = ((strong_x | strong_y).astype(np.uint8)) * 255
+        edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), dtype=np.uint8))
+        min_length = max(24, int(min(width, height) * 0.16))
+        lines = cv2.HoughLinesP(
+            edges,
+            rho=1,
+            theta=np.pi / 180.0,
+            threshold=max(18, int(min(width, height) * 0.06)),
+            minLineLength=min_length,
+            maxLineGap=max(4, int(min(width, height) * 0.025)),
+        )
+        if lines is None:
+            return None
+
+        mask = np.zeros((height, width), dtype=np.uint8)
+        long_axis_count = 0
+        for line in lines.reshape(-1, 4):
+            x1, y1, x2, y2 = [int(v) for v in line]
+            dx = abs(x2 - x1)
+            dy = abs(y2 - y1)
+            length = math.hypot(dx, dy)
+            if length < min_length:
+                continue
+            horizontal = dy <= max(2, dx * 0.12)
+            vertical = dx <= max(2, dy * 0.12)
+            if not (horizontal or vertical):
+                continue
+            long_axis_count += 1
+            cv2.line(mask, (x1, y1), (x2, y2), 255, max(3, int(round(min(width, height) / 150))))
+        return mask if long_axis_count >= 2 else None
+
+    def _periodic_block_boundary_mask(self, abs_gx: np.ndarray, abs_gy: np.ndarray) -> np.ndarray | None:
+        height, width = abs_gx.shape[:2]
+        mask = np.zeros((height, width), dtype=np.uint8)
+        line_count = 0
+        for axis, gradient, length in (("x", abs_gx, width), ("y", abs_gy, height)):
+            profile = gradient.mean(axis=0 if axis == "x" else 1)
+            if profile.size < 32:
+                continue
+            baseline = float(np.median(profile))
+            spread = float(np.percentile(profile, 92) - baseline)
+            threshold = baseline + max(2.0, spread * 0.55)
+            peaks = np.flatnonzero(profile > threshold)
+            if len(peaks) < 3:
+                continue
+            groups: list[tuple[int, int]] = []
+            start = int(peaks[0])
+            prev = int(peaks[0])
+            for value in peaks[1:]:
+                current = int(value)
+                if current - prev <= 2:
+                    prev = current
+                    continue
+                groups.append((start, prev))
+                start = current
+                prev = current
+            groups.append((start, prev))
+            centers = np.asarray([(a + b) * 0.5 for a, b in groups], dtype=np.float32)
+            if len(centers) < 3:
+                continue
+            gaps = np.diff(centers)
+            useful_gaps = gaps[(gaps >= 5.0) & (gaps <= 80.0)]
+            if len(useful_gaps) < 2:
+                continue
+            median_gap = float(np.median(useful_gaps))
+            regular = np.abs(useful_gaps - median_gap) <= max(2.5, median_gap * 0.22)
+            regularity = float(np.count_nonzero(regular) / max(1, len(useful_gaps)))
+            if regularity < 0.55:
+                continue
+            for center in centers:
+                pos = int(round(float(center)))
+                if axis == "x":
+                    cv2.line(mask, (pos, 0), (pos, height - 1), 255, 3)
+                else:
+                    cv2.line(mask, (0, pos), (width - 1, pos), 255, 3)
+                line_count += 1
+        return mask if line_count >= 3 else None
+
+    def _filter_feature_points(self, gray: np.ndarray, points: np.ndarray) -> np.ndarray | None:
+        flat = points.reshape(-1, 2)
+        kept: list[np.ndarray] = []
+        height, width = gray.shape[:2]
+        for point in flat:
+            x = int(round(float(point[0])))
+            y = int(round(float(point[1])))
+            if x < 6 or y < 6 or x >= width - 6 or y >= height - 6:
+                continue
+            patch = gray[y - 7 : y + 8, x - 7 : x + 8]
+            if patch.shape != (15, 15):
+                continue
+            if self._looks_like_grid_or_block_corner(patch):
+                continue
+            kept.append(point)
+        if not kept:
+            return None
+        return np.asarray(kept, dtype=np.float32).reshape(-1, 1, 2)
+
+    @staticmethod
+    def _looks_like_grid_or_block_corner(patch: np.ndarray) -> bool:
+        patch_f = patch.astype(np.float32)
+        gx = cv2.Sobel(patch_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(patch_f, cv2.CV_32F, 0, 1, ksize=3)
+        abs_gx = np.abs(gx)
+        abs_gy = np.abs(gy)
+        total = float(abs_gx.sum() + abs_gy.sum())
+        if total < 1e-3:
+            return True
+        vertical_share = float(abs_gx.sum() / total)
+        horizontal_share = float(abs_gy.sum() / total)
+        mid = patch.shape[0] // 2
+        center_col_energy = float(abs_gx[:, mid - 1 : mid + 2].sum() / max(1e-3, abs_gx.sum()))
+        center_row_energy = float(abs_gy[mid - 1 : mid + 2, :].sum() / max(1e-3, abs_gy.sum()))
+        vertical_profile = abs_gx.mean(axis=0)
+        horizontal_profile = abs_gy.mean(axis=1)
+        vertical_peak_ratio = float(vertical_profile.max() / max(1e-3, np.median(vertical_profile) + 1e-3))
+        horizontal_peak_ratio = float(horizontal_profile.max() / max(1e-3, np.median(horizontal_profile) + 1e-3))
+        local_std = float(np.std(patch_f))
+
+        is_cross = center_col_energy > 0.48 and center_row_energy > 0.48 and abs(vertical_share - horizontal_share) < 0.22
+        is_single_axis_block = max(vertical_share, horizontal_share) > 0.82 and local_std < 38.0
+        is_hard_rect_edge = max(vertical_peak_ratio, horizontal_peak_ratio) > 5.5 and local_std < 48.0
+        return is_cross or is_single_axis_block or is_hard_rect_edge
+
+    def _track_points(
+        self,
+        prev_gray: np.ndarray,
+        gray: np.ndarray,
+        prev_points: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        empty_points = np.empty((0, 2), dtype=np.float32)
+        empty_errors = np.empty((0,), dtype=np.float32)
+        if prev_points is None or len(prev_points) == 0:
+            return empty_points, empty_points, empty_errors
+
+        next_points, status, errors = cv2.calcOpticalFlowPyrLK(prev_gray, gray, prev_points, None, **self.lk_params)
+        if next_points is None or status is None:
+            return empty_points, empty_points, empty_errors
+        back_points, back_status, _back_errors = cv2.calcOpticalFlowPyrLK(gray, prev_gray, next_points, None, **self.lk_params)
+        if back_points is None or back_status is None:
+            return empty_points, empty_points, empty_errors
+
+        old = prev_points.reshape(-1, 2)
+        new = next_points.reshape(-1, 2)
+        back = back_points.reshape(-1, 2)
+        fb_error = np.linalg.norm(old - back, axis=1)
+        lk_error = np.zeros(len(old), dtype=np.float32) if errors is None else errors.reshape(-1).astype(np.float32)
+        valid = (status.reshape(-1) == 1) & (back_status.reshape(-1) == 1) & np.isfinite(new).all(axis=1)
+        valid &= fb_error <= self.max_track_error
+        if np.any(valid):
+            relaxed_error = max(18.0, float(np.percentile(lk_error[valid], 82)) * 1.8)
+            valid &= lk_error <= relaxed_error
+        return old[valid].astype(np.float32), new[valid].astype(np.float32), lk_error[valid].astype(np.float32)
 
     def _estimate_prev_to_current_transform(
         self,
         old: np.ndarray,
         new: np.ndarray,
         motion: tuple[float, float],
-    ) -> tuple[np.ndarray, int]:
+    ) -> tuple[np.ndarray, int, float]:
+        residual_spread = self._motion_residual_spread(old, new, motion)
         if len(old) >= 8 and len(new) >= 8:
             affine, inlier_mask = cv2.estimateAffinePartial2D(
                 old,
                 new,
                 method=cv2.RANSAC,
                 ransacReprojThreshold=3.0,
-                maxIters=2000,
-                confidence=0.98,
-                refineIters=10,
+                maxIters=2500,
+                confidence=0.99,
+                refineIters=12,
             )
             if affine is not None and self._affine_is_sane(affine):
                 transform = np.eye(3, dtype=np.float64)
                 transform[:2, :] = affine.astype(np.float64)
                 inliers = int(0 if inlier_mask is None else np.count_nonzero(inlier_mask))
-                return transform, inliers
+                if inlier_mask is not None:
+                    inlier_values = inlier_mask.reshape(-1).astype(bool)
+                    residual_spread = self._motion_residual_spread(old[inlier_values], new[inlier_values], motion)
+                return transform, inliers, residual_spread
 
         dx, dy = motion
         transform = np.asarray([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
-        return transform, int(len(old))
+        return transform, int(len(old)), residual_spread
+
+    def _motion_residual_spread(self, old: np.ndarray, new: np.ndarray, motion: tuple[float, float]) -> float:
+        if len(old) < 4 or len(new) < 4:
+            return 999.0
+        residual = (new - old) - np.asarray(motion, dtype=np.float32)
+        distance = np.linalg.norm(residual, axis=1)
+        return float(np.percentile(distance, 75))
+
+    def _phase_correlation_transform(self, prev_gray: np.ndarray, gray: np.ndarray) -> np.ndarray:
+        transform = np.eye(3, dtype=np.float64)
+        try:
+            prev_float = np.float32(prev_gray)
+            gray_float = np.float32(gray)
+            window = cv2.createHanningWindow((prev_gray.shape[1], prev_gray.shape[0]), cv2.CV_32F)
+            shift, response = cv2.phaseCorrelate(prev_float, gray_float, window)
+            if response >= 0.02 and math.isfinite(shift[0]) and math.isfinite(shift[1]):
+                transform[0, 2] = float(shift[0])
+                transform[1, 2] = float(shift[1])
+        except cv2.error:
+            pass
+        return transform
+
+    @staticmethod
+    def _blend_translation(visual: np.ndarray, fallback: np.ndarray, *, visual_weight: float) -> np.ndarray:
+        result = visual.copy()
+        weight = max(0.0, min(1.0, float(visual_weight)))
+        result[0, 2] = float(visual[0, 2]) * weight + float(fallback[0, 2]) * (1.0 - weight)
+        result[1, 2] = float(visual[1, 2]) * weight + float(fallback[1, 2]) * (1.0 - weight)
+        return result
+
+    @staticmethod
+    def _blend_linear_toward_identity(transform: np.ndarray, scale: float) -> np.ndarray:
+        result = transform.copy()
+        amount = max(0.0, min(1.0, float(scale)))
+        identity = np.eye(2, dtype=np.float64)
+        result[:2, :2] = identity + (result[:2, :2] - identity) * amount
+        return result
 
     def _affine_is_sane(self, affine: np.ndarray) -> bool:
         if not np.isfinite(affine).all():
@@ -311,46 +530,168 @@ class VisualOdometryMapper:
         scale_x = math.hypot(a, c)
         scale_y = math.hypot(b, d)
         max_dim = max(self.frame_size or (640, 360))
-        return 0.65 <= scale_x <= 1.45 and 0.65 <= scale_y <= 1.45 and abs(tx) <= max_dim and abs(ty) <= max_dim
+        return 0.72 <= scale_x <= 1.32 and 0.72 <= scale_y <= 1.32 and abs(tx) <= max_dim * 0.55 and abs(ty) <= max_dim * 0.55
 
     def _integrate_transform(self, prev_to_current: np.ndarray) -> None:
         try:
             current_to_prev = np.linalg.inv(prev_to_current)
         except np.linalg.LinAlgError:
             current_to_prev = np.eye(3, dtype=np.float64)
-        self.current_to_mosaic = self.current_to_mosaic @ current_to_prev
+        self.world_from_current = self.world_from_current @ current_to_prev
 
-    def _apply_inertial_rotation_hint(self, prev_to_current: np.ndarray, telemetry: object | None) -> np.ndarray:
+    def _consume_inertial_delta_yaw(self, telemetry: object | None) -> float:
         yaw_rad = getattr(telemetry, "yaw_rad", None) if telemetry is not None else None
-        if yaw_rad is None:
-            return prev_to_current
-        if self.last_yaw_rad is None:
+        if yaw_rad is not None:
+            if self.last_yaw_rad is None:
+                self.last_yaw_rad = float(yaw_rad)
+                self.last_imu_delta_yaw = 0.0
+                return 0.0
+            delta = _wrap_angle(float(yaw_rad) - self.last_yaw_rad)
             self.last_yaw_rad = float(yaw_rad)
-            return prev_to_current
-        delta_yaw = _wrap_angle(float(yaw_rad) - self.last_yaw_rad)
-        self.last_yaw_rad = float(yaw_rad)
-        if abs(delta_yaw) < math.radians(0.2):
-            return prev_to_current
-        if abs(delta_yaw) > math.radians(35.0):
-            return prev_to_current
-        visual_yaw = math.atan2(float(prev_to_current[1, 0]), float(prev_to_current[0, 0]))
-        error = _wrap_angle(delta_yaw - visual_yaw)
-        if abs(error) < math.radians(1.0):
-            return prev_to_current
-        corrected_yaw = visual_yaw + error * 0.65
-        scale = max(0.7, min(1.3, math.hypot(float(prev_to_current[0, 0]), float(prev_to_current[1, 0]))))
-        tx = float(prev_to_current[0, 2])
-        ty = float(prev_to_current[1, 2])
-        c = math.cos(corrected_yaw) * scale
-        s = math.sin(corrected_yaw) * scale
-        corrected = prev_to_current.copy()
-        corrected[0, 0] = c
-        corrected[0, 1] = -s
-        corrected[1, 0] = s
-        corrected[1, 1] = c
-        corrected[0, 2] = tx
-        corrected[1, 2] = ty
-        return corrected
+        else:
+            gz_dps = getattr(telemetry, "gz_dps", None) if telemetry is not None else None
+            if gz_dps is None:
+                self.last_imu_delta_yaw = 0.0
+                return 0.0
+            fps = self.state.fps if self.state.fps > 1.0 else 30.0
+            delta = math.radians(float(gz_dps)) / max(1.0, fps)
+
+        if not math.isfinite(delta) or abs(delta) > math.radians(45.0):
+            delta = 0.0
+        self.last_imu_delta_yaw = float(delta)
+        return float(delta)
+
+    def _rotate_points_around_center(self, points: np.ndarray, delta_yaw: float) -> np.ndarray:
+        if len(points) == 0 or abs(delta_yaw) < 1e-6:
+            return points
+        matrix = self._centered_rotation_matrix(delta_yaw)
+        homogeneous = np.column_stack([points.astype(np.float64), np.ones(len(points), dtype=np.float64)])
+        rotated = (matrix @ homogeneous.T).T
+        return rotated[:, :2].astype(np.float32)
+
+    def _centered_rotation_matrix(self, delta_yaw: float) -> np.ndarray:
+        if self.frame_size is None:
+            return np.eye(3, dtype=np.float64)
+        width, height = self.frame_size
+        cx = width * 0.5
+        cy = height * 0.5
+        c = math.cos(delta_yaw)
+        s = math.sin(delta_yaw)
+        return np.asarray(
+            [
+                [c, s, (1.0 - c) * cx - s * cy],
+                [-s, c, s * cx + (1.0 - c) * cy],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def _motion_confidence(*, residual_spread: float, inliers: int, tracked: int, delta_yaw: float) -> float:
+        if tracked <= 0:
+            return 0.0
+        inlier_ratio = max(0.0, min(1.0, inliers / max(1, tracked)))
+        residual_penalty = max(0.0, min(1.0, (residual_spread - 1.2) / 6.0))
+        yaw_penalty = max(0.0, min(1.0, (abs(math.degrees(delta_yaw)) - 2.0) / 18.0))
+        confidence = inlier_ratio * (1.0 - residual_penalty) * (1.0 - yaw_penalty * 0.45)
+        return max(0.08, min(1.0, confidence))
+
+    def _turn_translation_scale(self, *, telemetry: object | None, delta_yaw: float, residual_spread: float) -> tuple[float, str]:
+        if telemetry is None or not getattr(telemetry, "is_fresh", False):
+            return 1.0, "no_imu"
+        gx_dps = _finite_float(getattr(telemetry, "gx_dps", None))
+        gy_dps = _finite_float(getattr(telemetry, "gy_dps", None))
+        gz_dps = _finite_float(getattr(telemetry, "gz_dps", None))
+        yaw_step_deg = abs(math.degrees(delta_yaw))
+        yaw_rate = abs(gz_dps) if gz_dps is not None else 0.0
+        angular_components = [value for value in (gx_dps, gy_dps, gz_dps) if value is not None]
+        angular_rate = math.sqrt(sum(value * value for value in angular_components)) if angular_components else 0.0
+
+        freeze_step_deg = max(0.35, self.freeze_yaw_rate_dps / 30.0)
+        attenuate_step_deg = max(0.18, self.attenuate_yaw_rate_dps / 32.0)
+        if (
+            yaw_rate >= self.freeze_yaw_rate_dps
+            or yaw_step_deg >= freeze_step_deg
+            or angular_rate >= self.freeze_angular_rate_dps
+        ):
+            return 0.0, "freeze"
+        if (
+            yaw_rate >= self.attenuate_yaw_rate_dps
+            or yaw_step_deg >= attenuate_step_deg
+            or angular_rate >= self.attenuate_angular_rate_dps
+        ):
+            return 0.18 if residual_spread <= 3.5 else 0.0, "attenuate"
+        if residual_spread > 8.0 and (
+            yaw_rate >= self.attenuate_yaw_rate_dps * 0.55
+            or yaw_step_deg >= attenuate_step_deg * 0.65
+            or angular_rate >= self.attenuate_angular_rate_dps * 0.55
+        ):
+            return 0.0, "unstable"
+        return 1.0, "track"
+
+    def _update_pose(self, previous_xy: tuple[float, float]) -> None:
+        if self.frame_size is None or self.reference_center is None:
+            return
+        width, height = self.frame_size
+        center = self._project_current_points(np.asarray([[width * 0.5, height * 0.5]], dtype=np.float64))[0]
+        axis = self._project_current_points(np.asarray([[width * 0.5 + 45.0, height * 0.5]], dtype=np.float64))[0]
+        ref_x, ref_y = self.reference_center
+        self.state.x = float(center[0] - ref_x)
+        self.state.y = float(-(center[1] - ref_y))
+        axis_x = float(axis[0] - ref_x)
+        axis_y = float(-(axis[1] - ref_y))
+        self.state.heading = float(math.atan2(axis_y - self.state.y, axis_x - self.state.x))
+        self.state.last_motion = (self.state.x - previous_xy[0], self.state.y - previous_xy[1])
+
+        if not self.state.trajectory:
+            self.state.trajectory.append((self.state.x, self.state.y))
+        else:
+            last_x, last_y = self.state.trajectory[-1]
+            step = math.hypot(self.state.x - last_x, self.state.y - last_y)
+            threshold = max(1.0, min(8.0, math.hypot(*self.state.last_motion) * 0.35))
+            if step >= threshold:
+                self.state.trajectory.append((self.state.x, self.state.y))
+        if len(self.state.trajectory) > 5000:
+            self.state.trajectory = self.state.trajectory[-5000:]
+
+    def _project_current_points(self, points: np.ndarray) -> np.ndarray:
+        homogeneous = np.column_stack([points.astype(np.float64), np.ones(len(points), dtype=np.float64)])
+        projected = (self.world_from_current @ homogeneous.T).T
+        denom = np.maximum(1e-9, projected[:, 2:3])
+        return projected[:, :2] / denom
+
+    def _refresh_features(self, gray: np.ndarray, current_points: np.ndarray) -> np.ndarray | None:
+        if len(current_points) >= self.redetect_below:
+            return current_points.reshape(-1, 1, 2).astype(np.float32)
+
+        mask = np.full(gray.shape, 255, dtype=np.uint8)
+        for point in current_points.astype(np.int32):
+            cv2.circle(mask, (int(point[0]), int(point[1])), 9, 0, -1)
+        detected = self._detect_features(gray, mask=mask)
+        if detected is None or len(detected) == 0:
+            return current_points.reshape(-1, 1, 2).astype(np.float32) if len(current_points) else None
+        if len(current_points) == 0:
+            return detected.astype(np.float32)
+        combined = np.vstack([current_points.reshape(-1, 2), detected.reshape(-1, 2)])
+        if len(combined) > self.max_points:
+            combined = combined[: self.max_points]
+        return combined.reshape(-1, 1, 2).astype(np.float32)
+
+    def _robust_motion(self, old: np.ndarray, new: np.ndarray) -> tuple[float, float]:
+        if len(old) == 0:
+            return 0.0, 0.0
+        delta = new - old
+        if len(delta) < 8:
+            median = np.median(delta, axis=0)
+            return float(median[0]), float(median[1])
+        median = np.median(delta, axis=0)
+        distance = np.linalg.norm(delta - median, axis=1)
+        threshold = max(2.0, float(np.percentile(distance, 70)) * 1.7)
+        inliers = delta[distance <= threshold]
+        if len(inliers) == 0:
+            return float(median[0]), float(median[1])
+        motion = np.median(inliers, axis=0)
+        return float(motion[0]), float(motion[1])
 
     def _update_telemetry_state(self, telemetry: object | None) -> None:
         if telemetry is None or not getattr(telemetry, "is_fresh", False):
@@ -359,7 +700,6 @@ class VisualOdometryMapper:
         yaw_rad = getattr(telemetry, "yaw_rad", None)
         if yaw_rad is not None and self.reference_yaw_rad is None:
             self.reference_yaw_rad = float(yaw_rad)
-            self.last_yaw_rad = float(yaw_rad)
         altitude = getattr(telemetry, "altitude_m", None)
         if altitude is not None:
             if self.last_altitude_m is not None:
@@ -369,616 +709,36 @@ class VisualOdometryMapper:
             self.last_altitude_m = float(altitude)
         self.last_telemetry_summary = telemetry.summary()
 
-    def _blend_live_transform(self, visual: np.ndarray, ecc: np.ndarray) -> np.ndarray:
-        result = visual.copy()
-        result[0, 2] = float(visual[0, 2]) * 0.35 + float(ecc[0, 2]) * 0.65
-        result[1, 2] = float(visual[1, 2]) * 0.35 + float(ecc[1, 2]) * 0.65
-        return result
-
-    def _quick_align_gray(self, frame: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if gray.shape[1] > 240:
-            scale = 240.0 / float(gray.shape[1])
-            gray = cv2.resize(gray, (240, max(1, int(gray.shape[0] * scale))), interpolation=cv2.INTER_AREA)
-        gray = cv2.equalizeHist(gray)
-        return cv2.GaussianBlur(gray, (3, 3), 0)
-
-    def _prepare_map_frame(self, frame: np.ndarray) -> np.ndarray:
-        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-        l_channel, a_channel, b_channel = cv2.split(lab)
-        p2, p995 = np.percentile(l_channel, [2.0, 99.5])
-        stretched = np.clip((l_channel.astype(np.float32) - p2) * (150.0 / max(1.0, p995 - p2)) + 10.0, 0.0, 190.0)
-        stretched_u8 = stretched.astype(np.uint8)
-        clahe = cv2.createCLAHE(clipLimit=0.9, tileGridSize=(8, 8))
-        l_out = clahe.apply(stretched_u8)
-        l_out = cv2.bilateralFilter(l_out, 5, 28, 28)
-        return cv2.cvtColor(cv2.merge([l_out, a_channel, b_channel]), cv2.COLOR_LAB2BGR)
-
-    def _estimate_fast_ecc_transform(self, prev_gray: np.ndarray, gray: np.ndarray, *, scale: float) -> np.ndarray:
-        warp = np.eye(2, 3, dtype=np.float32)
-        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 18, 1e-4)
-        try:
-            shift, response = cv2.phaseCorrelate(np.float32(prev_gray), np.float32(gray))
-            if response >= 0.02:
-                warp[0, 2] = float(shift[0])
-                warp[1, 2] = float(shift[1])
-                cv2.findTransformECC(prev_gray, gray, warp, cv2.MOTION_TRANSLATION, criteria, None, 3)
-        except cv2.error:
-            warp[:] = np.eye(2, 3, dtype=np.float32)
-        transform = np.eye(3, dtype=np.float64)
-        transform[:2, :] = warp.astype(np.float64)
-        transform[0, 2] *= float(scale)
-        transform[1, 2] *= float(scale)
-        return transform
-
-    def _append_live_history(self, frame: np.ndarray, prev_to_current: np.ndarray, *, force: bool = False) -> None:
-        if not self.transform_history:
-            self.transform_history = [np.eye(3, dtype=np.float64)]
-        try:
-            current_to_prev = np.linalg.inv(prev_to_current)
-        except np.linalg.LinAlgError:
-            current_to_prev = np.eye(3, dtype=np.float64)
-        absolute = self.transform_history[-1] @ current_to_prev
-        self.frame_history.append(frame.copy())
-        self.transform_history.append(absolute)
-        if len(self.frame_history) > self.history_limit:
-            self.frame_history = self.frame_history[-self.history_limit :]
-            self.transform_history = self.transform_history[-self.history_limit :]
-            anchor_inv = np.linalg.inv(self.transform_history[0])
-            self.transform_history = [anchor_inv @ transform for transform in self.transform_history]
-        self._refresh_live_panorama(force=force)
-
-    def _refresh_live_panorama(self, *, force: bool = False) -> None:
-        self._apply_high_quality_result()
-        if len(self.frame_history) < 2:
-            if self.frame_history:
-                self.live_panorama = self._fit_map_output(self.frame_history[-1])
-                self.live_explored_pixels = int(np.count_nonzero(cv2.cvtColor(self.live_panorama, cv2.COLOR_BGR2GRAY) > 6))
-                self.live_variant = "single_frame"
-            return
-        if not force and (self.state.frame_index % self.recompose_interval) != 0:
-            self._maybe_start_high_quality_recompose()
-            return
-        candidates = _build_ecc_candidates(
-            self.frame_history,
-            self.transform_history,
-            include_heavy_candidates=False,
-            only_variants={"strip_hard_clean"},
-        )
-        if not candidates:
-            return
-        best = self._select_live_candidate(candidates)
-        panorama = self._crop_live_panorama(best["panorama"])
-        self.live_panorama = self._fit_map_output(panorama)
-        self.live_variant = str(best["variant"])
-        gray = cv2.cvtColor(self.live_panorama, cv2.COLOR_BGR2GRAY)
-        self.live_explored_pixels = int(np.count_nonzero(gray > 6))
-        self._maybe_start_high_quality_recompose()
-
-    def _maybe_start_high_quality_recompose(self) -> None:
-        if self.state.frame_index < self.recompose_interval:
-            return
-        if len(self.frame_history) < min(6, self.history_limit):
-            return
-        if self.state.frame_index - self._last_hq_request_frame < self.high_quality_interval:
-            return
-        with self._hq_lock:
-            running = self._hq_thread is not None and self._hq_thread.is_alive()
-            if running:
-                return
-            self._last_hq_request_frame = self.state.frame_index
-            generation = self._hq_generation
-        frames = [frame.copy() for frame in self.frame_history]
-        transforms = [transform.copy() for transform in self.transform_history]
-        worker = threading.Thread(
-            target=self._run_high_quality_recompose,
-            args=(frames, transforms, generation),
-            name="mapping-graphcut-worker",
-            daemon=True,
-        )
-        with self._hq_lock:
-            self._hq_thread = worker
-        worker.start()
-
-    def _run_high_quality_recompose(
-        self,
-        frames: list[np.ndarray],
-        transforms: list[np.ndarray],
-        generation: int,
-    ) -> None:
-        try:
-            candidates = _build_ecc_candidates(
-                frames,
-                transforms,
-                include_heavy_candidates=False,
-                only_variants={"strip_hard_clean"},
-            )
-        except Exception:
-            candidates = []
-        if not candidates:
-            return
-        best = candidates[0]
-        panorama = self._crop_live_panorama(best["panorama"])
-        fitted = self._fit_map_output(panorama)
-        gray = cv2.cvtColor(fitted, cv2.COLOR_BGR2GRAY)
-        explored_pixels = int(np.count_nonzero(gray > 6))
-        variant = str(best["variant"])
-        with self._hq_lock:
-            if generation != self._hq_generation:
-                return
-            self._hq_result = (fitted, variant, explored_pixels)
-
-    def _apply_high_quality_result(self) -> None:
-        with self._hq_lock:
-            result = self._hq_result
-            self._hq_result = None
-        if result is None:
-            return
-        panorama, variant, explored_pixels = result
-        if explored_pixels <= 0:
-            return
-        self.live_panorama = panorama
-        self.live_variant = variant
-        self.live_explored_pixels = explored_pixels
-
-    def _select_live_candidate(self, candidates: list[dict[str, object]]) -> dict[str, object]:
-        strip_candidates = [candidate for candidate in candidates if str(candidate.get("variant", "")).startswith("strip")]
-        gray_frames = [cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in self.frame_history[-min(4, len(self.frame_history)) :]]
-        texture = float(np.median([gray.std() for gray in gray_frames])) if gray_frames else 0.0
-        stable_candidates = [candidate for candidate in candidates if candidate.get("variant") == "strip_stable"]
-        if texture >= 24.0 and stable_candidates:
-            return stable_candidates[0]
-        if texture >= 18.0 and strip_candidates:
-            return max(strip_candidates, key=lambda item: float(item.get("score_anti_ghost", item["score"])))
-        return max(candidates, key=lambda item: float(item.get("score_anti_ghost", item["score"])))
-
-    def _fit_map_output(self, image: np.ndarray) -> np.ndarray:
-        if image is None or image.size == 0:
-            return np.full((self.map_size, self.map_size, 3), 242, dtype=np.uint8)
-        image = self._crop_display_content(image)
-        h, w = image.shape[:2]
-        scale = min(self.map_size / max(1, w), self.map_size / max(1, h))
-        resized = cv2.resize(
-            image,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-        canvas = np.full((self.map_size, self.map_size, 3), 242, dtype=np.uint8)
-        rh, rw = resized.shape[:2]
-        y0 = (self.map_size - rh) // 2
-        x0 = (self.map_size - rw) // 2
-        canvas[y0 : y0 + rh, x0 : x0 + rw] = resized
-        return self._enhance_map_display(canvas)
-
-    def _crop_display_content(self, image: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        valid = (gray > 5) & (gray < 245)
-        if int(np.count_nonzero(valid)) < 600:
-            return image
-        kernel = np.ones((5, 5), dtype=np.uint8)
-        valid = cv2.morphologyEx(valid.astype(np.uint8) * 255, cv2.MORPH_CLOSE, kernel) > 0
-        ys, xs = np.where(valid)
-        if len(xs) == 0 or len(ys) == 0:
-            return image
-        margin = 3
-        x0 = int(max(0, xs.min() - margin))
-        y0 = int(max(0, ys.min() - margin))
-        x1 = int(min(image.shape[1], xs.max() + margin + 1))
-        y1 = int(min(image.shape[0], ys.max() + margin + 1))
-        if x1 - x0 < 24 or y1 - y0 < 24:
-            return image
-        return image[y0:y1, x0:x1].copy()
-
-    def _crop_live_panorama(self, image: np.ndarray) -> np.ndarray:
-        cropped = auto_crop_panorama(image)
-        if cropped is None or cropped.size == 0:
-            return cropped
-        gray = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
-        mask = (gray > 4) & (gray < 245)
-        if int(np.count_nonzero(mask)) < 800:
-            return cropped
-        kernel = np.ones((5, 5), dtype=np.uint8)
-        core = cv2.erode(mask.astype(np.uint8) * 255, kernel, iterations=1) > 0
-        ys, xs = np.where(core if np.any(core) else mask)
-        if len(xs) == 0 or len(ys) == 0:
-            return cropped
-        x0 = int(max(0, xs.min() - 2))
-        y0 = int(max(0, ys.min() - 2))
-        x1 = int(min(cropped.shape[1], xs.max() + 3))
-        y1 = int(min(cropped.shape[0], ys.max() + 3))
-        if x1 <= x0 or y1 <= y0:
-            return cropped
-        result = cropped[y0:y1, x0:x1].copy()
-        return self._trim_dirty_border(result)
-
-    def _trim_dirty_border(self, image: np.ndarray) -> np.ndarray:
-        h, w = image.shape[:2]
-        if h < 80 or w < 80:
-            return image
-        trim_x = min(max(4, int(round(w * 0.055))), max(4, w // 8))
-        trim_y = min(max(4, int(round(h * 0.05))), max(4, h // 8))
-        if w - trim_x * 2 < 48 or h - trim_y * 2 < 48:
-            return image
-        return image[trim_y : h - trim_y, trim_x : w - trim_x].copy()
-
-    def _enhance_map_display(self, image: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        valid = (gray > 4) & (gray < 235)
-        if int(np.count_nonzero(valid)) < 800:
-            return image
-        kernel = np.ones((7, 7), dtype=np.uint8)
-        valid = cv2.erode(valid.astype(np.uint8) * 255, kernel, iterations=1) > 0
-        if int(np.count_nonzero(valid)) < 800:
-            return image
-        valid = self._largest_valid_component(valid)
-
-        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-        l_channel, a_channel, b_channel = cv2.split(lab)
-        valid_luma = l_channel[valid]
-        low, high = np.percentile(valid_luma, [3.0, 98.5])
-        if high - low < 18.0:
-            center = float(np.median(valid_luma))
-            low = max(0.0, center - 18.0)
-            high = min(255.0, center + 62.0)
-        stretched = np.clip((l_channel.astype(np.float32) - low) * (190.0 / max(1.0, high - low)) + 14.0, 0.0, 210.0)
-        stretched_u8 = stretched.astype(np.uint8)
-        clahe = cv2.createCLAHE(clipLimit=0.85, tileGridSize=(8, 8))
-        enhanced_luma = clahe.apply(stretched_u8)
-
-        l_out = l_channel.copy()
-        l_out[valid] = enhanced_luma[valid]
-        a_out = a_channel.copy()
-        b_out = b_channel.copy()
-        a_out[valid] = np.clip(128.0 + (a_out[valid].astype(np.float32) - 128.0) * 0.72, 0.0, 255.0).astype(np.uint8)
-        b_out[valid] = np.clip(128.0 + (b_out[valid].astype(np.float32) - 128.0) * 0.72, 0.0, 255.0).astype(np.uint8)
-        enhanced = cv2.cvtColor(cv2.merge([l_out, a_out, b_out]), cv2.COLOR_LAB2BGR)
-        smoothed = cv2.bilateralFilter(enhanced, 5, 36, 36)
-        output = image.copy()
-        output[valid] = smoothed[valid]
-        output[~valid] = 242
-        return output
-
-    def _largest_valid_component(self, valid: np.ndarray) -> np.ndarray:
-        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(valid.astype(np.uint8), 8)
-        if count <= 1:
-            return valid
-        largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        area = int(stats[largest, cv2.CC_STAT_AREA])
-        if area < 800:
-            return valid
-        return labels == largest
-
-    def _blend_frame_into_mosaic(self, frame: np.ndarray) -> None:
-        self._ensure_current_view_inside(frame.shape[:2])
-        roi = self._current_frame_roi(frame.shape[:2], margin=3)
-        if roi is None:
-            return
-        x0, y0, x1, y1 = roi
-        roi_width = x1 - x0
-        roi_height = y1 - y0
-        local_transform = self.current_to_mosaic.copy()
-        local_transform[0, 2] -= x0
-        local_transform[1, 2] -= y0
-        size = (roi_width, roi_height)
-        warped = cv2.warpPerspective(
-            frame,
-            local_transform,
-            size,
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0),
-        )
-        mask_source = np.full(frame.shape[:2], 255, dtype=np.uint8)
-        mask = cv2.warpPerspective(
-            mask_source,
-            local_transform,
-            size,
-            flags=cv2.INTER_NEAREST,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-        confidence = self._frame_confidence(frame.shape[:2])
-        warped_confidence = cv2.warpPerspective(
-            confidence,
-            local_transform,
-            size,
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
-        )
-        active = (mask > 0) & (warped_confidence > 1e-3)
-        if not np.any(active):
-            return
-        mosaic_view = self.mosaic[y0:y1, x0:x1]
-        weight_view = self.mosaic_weight[y0:y1, x0:x1]
-        confidence_view = self.mosaic_confidence[y0:y1, x0:x1]
-        fresh = active & (weight_view == 0)
-        if np.any(fresh):
-            mosaic_view[fresh] = warped[fresh]
-            confidence_view[fresh] = warped_confidence[fresh]
-        overlap = active & (weight_view > 0)
-        if np.any(overlap):
-            overlap_idx = np.flatnonzero(overlap)
-            mosaic_flat = mosaic_view.reshape(-1, 3)
-            warped_flat = warped.reshape(-1, 3)
-            confidence_flat = confidence_view.reshape(-1)
-            warped_confidence_flat = warped_confidence.reshape(-1)
-
-            existing_confidence = confidence_flat[overlap_idx]
-            incoming_confidence = warped_confidence_flat[overlap_idx]
-            existing_rgb = mosaic_flat[overlap_idx].astype(np.float32)
-            incoming_rgb = warped_flat[overlap_idx].astype(np.float32)
-            confidence_gap = incoming_confidence - existing_confidence
-            color_gap = np.linalg.norm(incoming_rgb - existing_rgb, axis=1)
-
-            replace_new = (confidence_gap > 0.08) | ((color_gap > 28.0) & (confidence_gap > 0.0))
-            blend = (~replace_new) & (np.abs(confidence_gap) <= 0.08) & (color_gap < 28.0)
-
-            if np.any(replace_new):
-                replace_idx = overlap_idx[replace_new]
-                mosaic_flat[replace_idx] = warped_flat[replace_idx]
-                confidence_flat[replace_idx] = warped_confidence_flat[replace_idx]
-
-            if np.any(blend):
-                blend_idx = overlap_idx[blend]
-                alpha = warped_confidence_flat[blend_idx] / np.maximum(
-                    1e-6,
-                    warped_confidence_flat[blend_idx] + confidence_flat[blend_idx],
-                )
-                blended = (
-                    mosaic_flat[blend_idx].astype(np.float32) * (1.0 - alpha[:, None])
-                    + warped_flat[blend_idx].astype(np.float32) * alpha[:, None]
-                )
-                mosaic_flat[blend_idx] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
-                confidence_flat[blend_idx] = np.maximum(confidence_flat[blend_idx], warped_confidence_flat[blend_idx])
-        weight_view[active] = np.clip(weight_view[active].astype(np.uint16) + 1, 0, 255).astype(np.uint8)
-        self._invalidate_quality_cache()
-
-    def _ensure_current_view_inside(self, frame_shape: tuple[int, int]) -> None:
-        corners = self._project_frame_corners(frame_shape)
-        if corners.size == 0:
-            return
-        margin = 180.0
-        min_xy = corners.min(axis=0)
-        max_xy = corners.max(axis=0)
-        dx = 0.0
-        dy = 0.0
-        if min_xy[0] < margin:
-            dx = margin - min_xy[0]
-        elif max_xy[0] > self.mosaic_size - margin:
-            dx = self.mosaic_size - margin - max_xy[0]
-        if min_xy[1] < margin:
-            dy = margin - min_xy[1]
-        elif max_xy[1] > self.mosaic_size - margin:
-            dy = self.mosaic_size - margin - max_xy[1]
-        if abs(dx) > 0.5 or abs(dy) > 0.5:
-            self._shift_mosaic(dx, dy)
-
-    def _shift_mosaic(self, dx: float, dy: float) -> None:
-        shift = np.asarray([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
-        size = (self.mosaic_size, self.mosaic_size)
-        self.mosaic = cv2.warpPerspective(
-            self.mosaic,
-            shift,
-            size,
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(242, 242, 242),
-        )
-        self.mosaic_weight = cv2.warpPerspective(
-            self.mosaic_weight,
-            shift,
-            size,
-            flags=cv2.INTER_NEAREST,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-        self.mosaic_confidence = cv2.warpPerspective(
-            self.mosaic_confidence,
-            shift,
-            size,
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
-        )
-        self._invalidate_quality_cache()
-        self.current_to_mosaic = shift @ self.current_to_mosaic
-        self.state.x += dx
-        self.state.y += dy
-        self.state.trajectory = [(x + dx, y + dy) for x, y in self.state.trajectory]
-
-    def _update_pose_from_transform(self, motion: tuple[float, float]) -> None:
-        if self.frame_size is None:
-            return
-        width, height = self.frame_size
-        center = self._project_points(np.asarray([[width * 0.5, height * 0.5]], dtype=np.float64))[0]
-        axis = self._project_points(np.asarray([[width * 0.5 + 45.0, height * 0.5]], dtype=np.float64))[0]
-        origin = self.mosaic_size * 0.5
-        self.state.x = float(center[0] - origin)
-        self.state.y = float(center[1] - origin)
-        self.state.heading = float(math.atan2(axis[1] - center[1], axis[0] - center[0]))
-        dx, dy = motion
-        if len(self.state.trajectory) == 0:
-            self.state.trajectory.append((self.state.x, self.state.y))
+    def _trajectory_to_canvas(self, x: float, y: float, size: int) -> tuple[int, int]:
+        if self.state.trajectory:
+            max_extent = max(max(abs(px), abs(py)) for px, py in self.state.trajectory)
         else:
-            last_x, last_y = self.state.trajectory[-1]
-            threshold = max(1.5, math.hypot(dx, dy) * self.pixels_to_map * 0.2)
-            if math.hypot(self.state.x - last_x, self.state.y - last_y) >= threshold:
-                self.state.trajectory.append((self.state.x, self.state.y))
-        if len(self.state.trajectory) > 5000:
-            self.state.trajectory = self.state.trajectory[-5000:]
+            max_extent = max(abs(x), abs(y))
+        scale = (size * 0.42) / max(1.0, max_extent)
+        return int(size * 0.5 + x * scale), int(size * 0.5 - y * scale)
 
-    def _robust_motion(self, old: np.ndarray, new: np.ndarray) -> tuple[float, float]:
-        if len(old) < 8:
-            return 0.0, 0.0
-        delta = new - old
-        median = np.median(delta, axis=0)
-        distance = np.linalg.norm(delta - median, axis=1)
-        threshold = max(2.5, float(np.percentile(distance, 70)) * 1.8)
-        inliers = delta[distance <= threshold]
-        if len(inliers) == 0:
-            return float(median[0]), float(median[1])
-        motion = np.median(inliers, axis=0)
-        return float(motion[0]), float(motion[1])
-
-    def _project_frame_corners(self, frame_shape: tuple[int, int]) -> np.ndarray:
-        height, width = frame_shape
-        points = np.asarray(
-            [[0.0, 0.0], [float(width), 0.0], [float(width), float(height)], [0.0, float(height)]],
-            dtype=np.float64,
-        )
-        return self._project_points(points)
-
-    def _project_points(self, points: np.ndarray) -> np.ndarray:
-        homogeneous = np.column_stack([points.astype(np.float64), np.ones(len(points), dtype=np.float64)])
-        projected = (self.current_to_mosaic @ homogeneous.T).T
-        denom = np.maximum(1e-9, projected[:, 2:3])
-        return projected[:, :2] / denom
-
-    def _active_bounds(self, *, margin: int, active_mask: np.ndarray | None = None) -> tuple[int, int, int, int]:
-        if active_mask is None:
-            if self._quality_bounds_cache is None:
-                mask = self._quality_mask()
-                ys, xs = np.where(mask)
-                if len(xs) == 0 or len(ys) == 0:
-                    center = self.mosaic_size // 2
-                    half = min(self.map_size, self.mosaic_size) // 2
-                    self._quality_bounds_cache = (center - half, center - half, center + half, center + half)
-                else:
-                    self._quality_bounds_cache = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-            base_x0, base_y0, base_x1, base_y1 = self._quality_bounds_cache
-            x0 = int(max(0, base_x0 - margin))
-            y0 = int(max(0, base_y0 - margin))
-            x1 = int(min(self.mosaic_size, base_x1 + margin))
-            y1 = int(min(self.mosaic_size, base_y1 + margin))
-            return x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)
-
-        ys, xs = np.where(active_mask)
-        if len(xs) == 0 or len(ys) == 0:
-            center = self.mosaic_size // 2
-            half = min(self.map_size, self.mosaic_size) // 2
-            return center - half, center - half, center + half, center + half
-        x0 = int(max(0, xs.min() - margin))
-        y0 = int(max(0, ys.min() - margin))
-        x1 = int(min(self.mosaic_size, xs.max() + margin))
-        y1 = int(min(self.mosaic_size, ys.max() + margin))
-        return x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)
-
-    def _frame_confidence(self, frame_shape: tuple[int, int]) -> np.ndarray:
-        cached = self._frame_confidence_cache.get(frame_shape)
-        if cached is not None:
-            return cached
-
-        height, width = frame_shape
-        window_y = np.hanning(height) if height > 2 else np.ones(height, dtype=np.float32)
-        window_x = np.hanning(width) if width > 2 else np.ones(width, dtype=np.float32)
-        confidence = np.outer(window_y, window_x).astype(np.float32)
-        max_value = float(confidence.max())
-        if max_value <= 1e-6:
-            confidence.fill(1.0)
-        else:
-            confidence /= max_value
-        confidence = 0.08 + confidence * 0.92
-        self._frame_confidence_cache[frame_shape] = confidence
-        return confidence
-
-    def _quality_mask(self) -> np.ndarray:
-        if self._quality_mask_cache is None or self._quality_dirty:
-            self._quality_mask_cache = (self.mosaic_confidence >= 0.16) | (
-                (self.mosaic_weight >= 3) & (self.mosaic_confidence >= 0.08)
-            )
-            self._quality_pixels_cache = int(np.count_nonzero(self._quality_mask_cache))
-            self._quality_dirty = False
-        return self._quality_mask_cache
-
-    def _quality_pixels(self) -> int:
-        self._quality_mask()
-        return self._quality_pixels_cache
-
-    def _invalidate_quality_cache(self) -> None:
-        self._quality_mask_cache = None
-        self._quality_pixels_cache = 0
-        self._quality_bounds_cache = None
-        self._quality_dirty = True
-
-    def _current_frame_roi(self, frame_shape: tuple[int, int], *, margin: int = 0) -> tuple[int, int, int, int] | None:
-        corners = self._project_frame_corners(frame_shape)
-        if corners.size == 0:
-            return None
-        min_xy = np.floor(corners.min(axis=0) - margin).astype(np.int32)
-        max_xy = np.ceil(corners.max(axis=0) + margin).astype(np.int32)
-        x0 = int(max(0, min_xy[0]))
-        y0 = int(max(0, min_xy[1]))
-        x1 = int(min(self.mosaic_size, max_xy[0]))
-        y1 = int(min(self.mosaic_size, max_xy[1]))
-        if x1 <= x0 or y1 <= y0:
-            return None
-        return x0, y0, x1, y1
-
-    def _draw_mosaic_guides(self, image: np.ndarray, *, offset: tuple[int, int] = (0, 0)) -> None:
-        origin = self.mosaic_size * 0.5
-        ox, oy = offset
-        points = [(int(origin + x - ox), int(origin + y - oy)) for x, y in self.state.trajectory]
-        if len(points) > 1:
-            cv2.polylines(image, [np.asarray(points, dtype=np.int32)], False, (44, 116, 214), 4, cv2.LINE_AA)
-        if self.frame_size is not None:
-            corners = self._project_frame_corners((self.frame_size[1], self.frame_size[0])).astype(np.int32)
-            corners[:, 0] -= ox
-            corners[:, 1] -= oy
-            cv2.polylines(image, [corners], True, (32, 40, 230), 3, cv2.LINE_AA)
-        pos = (int(origin + self.state.x - ox), int(origin + self.state.y - oy))
-        cv2.circle(image, pos, 10, (20, 30, 230), -1, cv2.LINE_AA)
-        heading_end = (
-            int(pos[0] + 34 * math.cos(self.state.heading)),
-            int(pos[1] + 34 * math.sin(self.state.heading)),
-        )
-        cv2.line(image, pos, heading_end, (20, 30, 230), 3, cv2.LINE_AA)
-
-    def _draw_map_overlay(self, image: np.ndarray, *, offset: tuple[int, int]) -> None:
-        del offset
-        height, width = image.shape[:2]
-        panel_h = 86
-        cv2.rectangle(image, (0, 0), (width, panel_h), (245, 248, 252), -1)
-        cv2.line(image, (0, panel_h), (width, panel_h), (205, 214, 226), 1)
-        lines = [
-            "Stitched visual map",
-            self.state.status,
-            f"x={self.state.x:+.1f}px y={self.state.y:+.1f}px fps={self.state.fps:.1f}",
-        ]
-        y = 27
-        for index, line in enumerate(lines):
-            size = 0.7 if index == 0 else 0.48
-            thickness = 2 if index == 0 else 1
-            color = (32, 45, 63) if index == 0 else (78, 91, 108)
-            cv2.putText(image, line[:86], (16, y), cv2.FONT_HERSHEY_SIMPLEX, size, color, thickness, cv2.LINE_AA)
-            y += 24
-
-    def _draw_tracks(self, frame: np.ndarray, old: np.ndarray, new: np.ndarray) -> None:
+    def _draw_tracks(self, frame: np.ndarray, old: np.ndarray, new: np.ndarray, errors: np.ndarray) -> None:
         if len(old) == 0:
             return
-        step = max(1, len(old) // 90)
+        del errors
+        step = max(1, len(old) // 120)
         for old_pt, new_pt in zip(old[::step], new[::step]):
-            a, b = new_pt.astype(int)
-            c, d = old_pt.astype(int)
-            cv2.line(frame, (c, d), (a, b), (70, 180, 110), 1, cv2.LINE_AA)
-            cv2.circle(frame, (a, b), 2, (40, 90, 230), -1)
+            x0, y0 = old_pt.astype(int)
+            x1, y1 = new_pt.astype(int)
+            cv2.line(frame, (x0, y0), (x1, y1), (65, 185, 118), 1, cv2.LINE_AA)
+            cv2.circle(frame, (x1, y1), 2, (35, 80, 230), -1, cv2.LINE_AA)
 
     def _draw_overlay(self, frame: np.ndarray) -> None:
-        explored = self._quality_pixels()
         lines = [
-            "OpenCV visual-inertial mosaic map",
+            "Optical-flow aircraft trajectory",
             f"FPS {self.state.fps:4.1f}",
             f"features {self.state.tracked_points}",
-            f"map explored {explored // 1000}k px",
+            f"x={self.state.x:+.1f}px y={self.state.y:+.1f}px",
             f"motion dx={self.state.last_motion[0]:+.2f} dy={self.state.last_motion[1]:+.2f}",
         ]
         if self.last_telemetry_summary:
             lines.append(self.last_telemetry_summary[:86])
-        x, y = 14, 24
-        for line in lines:
-            cv2.putText(frame, line, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (10, 10, 10), 3, cv2.LINE_AA)
-            cv2.putText(frame, line, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (245, 248, 252), 1, cv2.LINE_AA)
-            y += 24
+        draw_status_overlay(frame, lines)
 
     def _update_fps(self) -> None:
         now = time.perf_counter()
@@ -988,5 +748,16 @@ class VisualOdometryMapper:
         self._last_time = now
 
 
+VisualOdometryMapper = OpticalFlowTrajectoryMapper
+
+
 def _wrap_angle(angle: float) -> float:
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _finite_float(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None

@@ -18,14 +18,14 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(frames))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    map_path = ROOT / "output" / "mjpeg_mosaic_map.png"
+    trajectory_path = ROOT / "output" / "mjpeg_trajectory.png"
     try:
         proc = subprocess.run(
             [
                 sys.executable,
                 str(ROOT / "main.py"),
                 "--backend",
-                "opencv_fallback",
+                "optical_flow",
                 "--source-type",
                 "mjpeg",
                 "--source-url",
@@ -38,8 +38,8 @@ def main() -> None:
                 "12",
                 "--max-seconds",
                 "12",
-                "--save-map",
-                str(map_path),
+                "--save-trajectory",
+                str(trajectory_path),
             ],
             cwd=str(ROOT),
             text=True,
@@ -53,16 +53,16 @@ def main() -> None:
     print(proc.stdout)
     if proc.returncode != 0:
         raise SystemExit(proc.returncode)
-    for token in ("SOURCE_SELECTED mjpeg", "MAPPING_SMOKE_OK", "visual mosaic map fallback"):
+    for token in ("SOURCE_SELECTED mjpeg", "TRAJECTORY_SMOKE_OK", "PyrLK optical-flow aircraft trajectory"):
         if token not in proc.stdout:
             raise SystemExit(f"missing {token}")
-    image = cv2.imread(str(map_path))
+    image = cv2.imread(str(trajectory_path))
     if image is None or image.size == 0:
-        raise SystemExit("mosaic map output was not generated")
-    if image.shape[1] <= 760 or image.shape[0] <= 420:
-        raise SystemExit(f"mosaic map did not expand beyond one frame: {image.shape}")
+        raise SystemExit("trajectory output was not generated")
+    if image.shape[1] < 320 or image.shape[0] < 320:
+        raise SystemExit(f"trajectory output is unexpectedly small: {image.shape}")
     if float(np.std(image)) < 8.0:
-        raise SystemExit("mosaic map looks blank")
+        raise SystemExit("trajectory output looks blank")
 
 
 def _make_frames() -> list[bytes]:
@@ -82,7 +82,7 @@ def _make_frames() -> list[bytes]:
     for i in range(34):
         x0 = 20 + i * 13
         image = world[70:430, x0 : x0 + 640].copy()
-        cv2.putText(image, f"mjpeg mosaic frame {i}", (24, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (30, 45, 65), 2)
+        cv2.putText(image, f"mjpeg trajectory frame {i}", (24, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (30, 45, 65), 2)
         ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         if ok:
             frames.append(encoded.tobytes())

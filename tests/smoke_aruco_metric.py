@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> None:
     camera_yaml = ROOT / "output" / "test_camera.yaml"
-    map_path = ROOT / "output" / "aruco_metric_map.png"
+    trajectory_path = ROOT / "output" / "aruco_metric_trajectory.png"
     camera_yaml.parent.mkdir(parents=True, exist_ok=True)
     with camera_yaml.open("w", encoding="utf-8") as f:
         yaml.safe_dump(
@@ -50,8 +50,8 @@ def main() -> None:
                 "--headless",
                 "--frames",
                 "8",
-                "--save-map",
-                str(map_path),
+                "--save-trajectory",
+                str(trajectory_path),
             ],
             cwd=str(ROOT),
             env=env,
@@ -66,8 +66,8 @@ def main() -> None:
     for token in ("FAKE_SDK_CONNECT", "FAKE_SDK_CLOSE", "BACKEND aruco_metric", "METRIC_SCALE True"):
         if token not in proc.stdout:
             raise SystemExit(f"missing {token}")
-    if not map_path.exists() or map_path.stat().st_size < 1000:
-        raise SystemExit("map output was not generated")
+    if not trajectory_path.exists() or trajectory_path.stat().st_size < 1000:
+        raise SystemExit("trajectory output was not generated")
 
 
 def _write_fake_sdk(tmp_path: Path) -> None:
